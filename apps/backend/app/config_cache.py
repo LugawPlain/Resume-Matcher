@@ -5,14 +5,11 @@ This module owns the cached read of ``config.json`` so that routers
 """
 
 import copy
-import json
-import logging
 import time
+from pathlib import Path
 from typing import Any
 
-from app.config import settings
-
-logger = logging.getLogger(__name__)
+from app.config import _read_config_json, get_config_path
 
 # Cache state — accessed without a lock because:
 # 1. The app runs single-worker uvicorn (one thread, cooperative async).
@@ -22,6 +19,7 @@ logger = logging.getLogger(__name__)
 #    require making load_config async and changing every caller.
 _config_cache: dict[str, Any] = {}
 _config_cache_time: float = 0.0
+_config_cache_path: Path | None = None
 _CONFIG_CACHE_TTL: float = 300.0  # 5 minutes
 
 
@@ -30,9 +28,10 @@ def invalidate_config_cache() -> None:
 
     Call this after any write to config.json.
     """
-    global _config_cache, _config_cache_time
+    global _config_cache, _config_cache_time, _config_cache_path
     _config_cache = {}
     _config_cache_time = 0.0
+    _config_cache_path = None
 
 
 def load_config() -> dict[str, Any]:
@@ -40,25 +39,20 @@ def load_config() -> dict[str, Any]:
 
     Returns a deep copy so callers cannot corrupt the cached data.
     """
-    global _config_cache, _config_cache_time
+    global _config_cache, _config_cache_time, _config_cache_path
     now = time.monotonic()
-    if _config_cache and (now - _config_cache_time) < _CONFIG_CACHE_TTL:
+    config_path = get_config_path()
+    if (
+        _config_cache
+        and _config_cache_path == config_path
+        and (now - _config_cache_time) < _CONFIG_CACHE_TTL
+    ):
         return copy.deepcopy(_config_cache)
 
-    config_path = settings.config_path
-    if not config_path.exists():
-        _config_cache = {}
-        _config_cache_time = now
-        return {}
-    try:
-        _config_cache = json.loads(config_path.read_text())
-        _config_cache_time = now
-        return copy.deepcopy(_config_cache)
-    except (json.JSONDecodeError, OSError) as e:
-        logger.error("Failed to load config: %s", e)
-        _config_cache = {}
-        _config_cache_time = now
-        return {}
+    _config_cache_path = config_path
+    _config_cache = _read_config_json()
+    _config_cache_time = now
+    return copy.deepcopy(_config_cache)
 
 
 def get_content_language() -> str:

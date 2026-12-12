@@ -38,6 +38,7 @@ import {
   getSectionMeta,
   getAllSections,
   createCustomSection,
+  duplicateCustomSection,
   DEFAULT_SECTION_META,
 } from '@/lib/utils/section-helpers';
 import { useTranslations } from '@/lib/i18n';
@@ -45,9 +46,11 @@ import { useTranslations } from '@/lib/i18n';
 interface ResumeFormProps {
   resumeData: ResumeData;
   onUpdate: (data: ResumeData) => void;
+  /** Shown in the personal information section (the photo field). */
+  photoField?: React.ReactNode;
 }
 
-export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate }) => {
+export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate, photoField }) => {
   const { t } = useTranslations();
 
   // Get section metadata, falling back to defaults
@@ -218,6 +221,7 @@ export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate }) 
             <PersonalInfoForm
               data={resumeData.personalInfo || ({} as PersonalInfo)}
               onChange={(data) => onUpdate({ ...resumeData, personalInfo: data })}
+              extra={photoField}
             />
           );
 
@@ -332,6 +336,10 @@ export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate }) 
         case 'itemList':
           return (
             <GenericItemForm
+              // Scopes the item-level DndContext id to this section. Several
+              // custom item-list sections can be on the page at once and each
+              // needs its own id.
+              sectionKey={section.key}
               items={customSection?.items || []}
               onChange={(items) => updateCustomSection({ items })}
               itemLabel={t('builder.customSections.entryLabel')}
@@ -351,7 +359,7 @@ export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate }) 
 
         default:
           return (
-            <div className="text-steel-grey">
+            <div className="text-steel">
               {t('builder.customSections.unknownSectionType', { type: section.sectionType })}
             </div>
           );
@@ -366,6 +374,11 @@ export const ResumeForm: React.FC<ResumeFormProps> = ({ resumeData, onUpdate }) 
         onMoveUp={() => handleMoveUp(section.id)}
         onMoveDown={() => handleMoveDown(section.id)}
         onToggleVisibility={() => handleToggleVisibility(section.id)}
+        // Only custom sections are duplicated whole; built-in sections keep
+        // no Copy button (their entries can still be duplicated one by one).
+        onDuplicate={() =>
+          onUpdate(duplicateCustomSection(resumeData, section.id, t('builder.copySuffix')))
+        }
         isFirst={isFirst}
         isLast={isLast}
         canDelete={true}

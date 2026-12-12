@@ -1,11 +1,17 @@
 """Pydantic models matching frontend expectations."""
 
 import copy
+import math
 import re
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+
+from app.ai_limits import validate_source_size
+from app.config import normalize_provider
+from app.schemas.refinement import RefinementStats
+from app.schemas.writing_report import KeywordPlacement, WritingReport
 
 _TEXT_VALUE_KEYS = (
     "text",
@@ -19,6 +25,75 @@ _TEXT_VALUE_KEYS = (
     "label",
 )
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]+|\d+[.)])\s*")
+# A Technical Skills line that starts a new row on the resume (see the
+# frontend's lib/utils/skill-groups.ts). Kept through validation, never shown.
+SKILL_ROW_BREAK = "---"
+# A "Label: a, b" skills line. Same pattern as LABELED_LINE in the frontend's
+# lib/utils/skill-groups.ts; keep the two in sync.
+_SKILL_LABEL_RE = re.compile(r"^([^,:：，、]{1,40})(?::(?:\s+(.*))?|：\s*(.*))$")
+
+
+def _skill_line_kind(item: Any) -> str:
+    """Classify a skills line: "break", "bare" label, "label" with skills, or "skill"."""
+    line = item.strip() if isinstance(item, str) else ""
+    if line == SKILL_ROW_BREAK:
+        return "break"
+    match = _SKILL_LABEL_RE.match(line)
+    if match and match.group(1).strip():
+        return "label" if (match.group(2) or match.group(3) or "").strip() else "bare"
+    return "skill"
+
+
+def _split_skill_items(text: str) -> list[str]:
+    """Split on commas outside brackets, like splitSkills in the frontend parser."""
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char in "([（":
+            depth += 1
+        elif char in ")]）" and depth > 0:
+            depth -= 1
+        elif char in ",，、" and depth == 0:
+            items.append(text[start:index])
+            start = index + 1
+    items.append(text[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
+def skill_names(items: list[Any]) -> set[str]:
+    """Casefolded skill names in a skills list, counting each skill inside a
+    "Label: a, b" line, so a skill already in a group is not added again."""
+    names: set[str] = set()
+    for item in items:
+        line = item.strip() if isinstance(item, str) else ""
+        if not line or line == SKILL_ROW_BREAK:
+            continue
+        names.add(line.casefold())
+        match = _SKILL_LABEL_RE.match(line)
+        if match and match.group(1).strip():
+            rest = match.group(2) or match.group(3) or ""
+            names.update(skill.casefold() for skill in _split_skill_items(rest))
+    return names
+
+
+def has_skill_row_layout(items: list[Any]) -> bool:
+    """True when position carries meaning: a "---" break, or a bare "Label:" that
+    owns the lines below it. Reordering such a list would move skills between
+    rows; self-contained "Label: a, b" lines can move freely."""
+    return any(_skill_line_kind(item) in ("break", "bare") for item in items)
+
+
+def skills_end_in_open_label(items: list[Any]) -> bool:
+    """True when a skill appended at the end would join a bare label's group."""
+    open_label = False
+    for item in items:
+        kind = _skill_line_kind(item)
+        if kind in ("break", "label"):
+            open_label = False
+        elif kind == "bare":
+            open_label = True
+    return open_label
 
 
 def _extract_text_fragments(
@@ -60,6 +135,23 @@ def _extract_text_fragments(
     return []
 
 
+def _none_to_empty(value: Any) -> Any:
+    """JSON null means "not there", which for a text field is the empty string."""
+    return "" if value is None else value
+
+
+def _none_to_zero(value: Any) -> Any:
+    return 0 if value is None else value
+
+
+# A text field of the resume. Models, small local ones especially, answer null
+# for a detail the resume doesn't have (no address, a degree without dates);
+# that reads as "", never as a validation error that fails the upload.
+Text = Annotated[str, BeforeValidator(_none_to_empty)]
+# An entry's id, which a model may also leave null.
+EntryId = Annotated[int, BeforeValidator(_none_to_zero)]
+
+
 def _coerce_text(value: Any, joiner: str = " ") -> str:
     """Coerce nested values into a single text string."""
     return joiner.join(_extract_text_fragments(value)).strip()
@@ -73,37 +165,67 @@ def _coerce_optional_text(value: Any) -> str | None:
     return text or None
 
 
-def _split_description_lines(value: str) -> list[str]:
+def _split_description_lines(
+    value: str,
+    *,
+    preserve_line_break_marker: bool = False,
+) -> list[str]:
     """Split a description block into clean bullet lines."""
     items: list[str] = []
+
     for raw_line in re.split(r"\r?\n+", value):
-        line = _BULLET_PREFIX_RE.sub("", raw_line.strip())
+        raw = raw_line.strip()
+
+        # Preserve the custom line-break marker when processing technical skills.
+        if preserve_line_break_marker and raw == SKILL_ROW_BREAK:
+            items.append(raw)
+            continue
+
+        line = _BULLET_PREFIX_RE.sub("", raw)
+
         if line:
             items.append(line)
+
     return items
 
 
-def _coerce_string_list(value: Any) -> list[str]:
+def _coerce_string_list(
+    value: Any,
+    *,
+    preserve_line_break_marker: bool = False,
+) -> list[str]:
     """Coerce nested/string values into a list of strings."""
     if value is None:
         return []
 
     if isinstance(value, str):
-        return _split_description_lines(value)
+        return _split_description_lines(
+            value,
+            preserve_line_break_marker=preserve_line_break_marker,
+        )
 
     if isinstance(value, list):
         items: list[str] = []
+
         for entry in value:
             if isinstance(entry, str):
-                items.extend(_split_description_lines(entry))
+                items.extend(
+                    _split_description_lines(
+                        entry,
+                        preserve_line_break_marker=preserve_line_break_marker,
+                    )
+                )
                 continue
 
             coerced = _coerce_text(entry)
+
             if coerced:
                 items.append(coerced)
+
         return items
 
     coerced = _coerce_text(value)
+
     return [coerced] if coerced else []
 
 
@@ -140,11 +262,11 @@ class SectionType(str, Enum):
 class PersonalInfo(BaseModel):
     """Personal information section."""
 
-    name: str = ""
-    title: str = ""
-    email: str = ""
-    phone: str = ""
-    location: str = ""
+    name: Text = ""
+    title: Text = ""
+    email: Text = ""
+    phone: Text = ""
+    location: Text = ""
     website: str | None = None
     linkedin: str | None = None
     github: str | None = None
@@ -153,13 +275,16 @@ class PersonalInfo(BaseModel):
 class Experience(BaseModel):
     """Work experience entry."""
 
-    id: int = 0
-    title: str = ""
-    company: str = ""
+    id: EntryId = 0
+    title: Text = ""
+    company: Text = ""
     location: str | None = None
-    years: str = ""
+    years: Text = ""
     description: list[str] = Field(default_factory=list)
     descriptionStyles: list[Literal["bullet", "plain"]] = Field(default_factory=list)
+    # Renders as one "Title, Company, years" line under "Earlier experience"; the
+    # description and location stay stored but are not shown.
+    condensed: bool = False
 
     @field_validator("description", mode="before")
     @classmethod
@@ -173,6 +298,13 @@ class Experience(BaseModel):
     ) -> list[Literal["bullet", "plain"]]:
         return _coerce_description_styles(value)
 
+    @field_validator("condensed", mode="before")
+    @classmethod
+    def _normalize_condensed(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() == "true"
+
     @model_validator(mode="after")
     def _sync_description_styles(self) -> "Experience":
         self.descriptionStyles = _align_description_styles(
@@ -184,10 +316,10 @@ class Experience(BaseModel):
 class Education(BaseModel):
     """Education entry."""
 
-    id: int = 0
-    institution: str = ""
-    degree: str = ""
-    years: str = ""
+    id: EntryId = 0
+    institution: Text = ""
+    degree: Text = ""
+    years: Text = ""
     description: str | None = None
 
     @field_validator("description", mode="before")
@@ -199,10 +331,10 @@ class Education(BaseModel):
 class Project(BaseModel):
     """Personal project entry."""
 
-    id: int = 0
-    name: str = ""
-    role: str = ""
-    years: str = ""
+    id: EntryId = 0
+    name: Text = ""
+    role: Text = ""
+    years: Text = ""
     github: str | None = None
     website: str | None = None
     description: list[str] = Field(default_factory=list)
@@ -236,8 +368,15 @@ class AdditionalInfo(BaseModel):
     certificationsTraining: list[str] = Field(default_factory=list)
     awards: list[str] = Field(default_factory=list)
 
+    @field_validator("technicalSkills", mode="before")
+    @classmethod
+    def _normalize_technical_skills(cls, value: Any) -> list[str]:
+        return _coerce_string_list(
+            value,
+            preserve_line_break_marker=True,
+        )
+
     @field_validator(
-        "technicalSkills",
         "languages",
         "certificationsTraining",
         "awards",
@@ -264,11 +403,11 @@ class SectionMeta(BaseModel):
 class CustomSectionItem(BaseModel):
     """Generic item for custom item-based sections."""
 
-    id: int = 0
-    title: str = ""  # Primary title
+    id: EntryId = 0
+    title: Text = ""  # Primary title
     subtitle: str | None = None  # Secondary info (company, institution, etc.)
     location: str | None = None
-    years: str = ""
+    years: Text = ""
     description: list[str] = Field(default_factory=list)
     descriptionStyles: list[Literal["bullet", "plain"]] = Field(default_factory=list)
 
@@ -386,12 +525,80 @@ DEFAULT_SECTION_META: list[dict[str, Any]] = [
     },
 ]
 
+_DEFAULT_SECTION_KEYS = frozenset(meta["key"] for meta in DEFAULT_SECTION_META)
+
+
+def _custom_section_display_name(key: str) -> str:
+    """Readable name for a customSections key, e.g. "volunteer_work"."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key)
+    words = re.split(r"[\s_-]+", spaced.strip())
+    return " ".join(word[:1].upper() + word[1:] for word in words if word) or key
+
+
+def _sync_custom_section_meta(
+    section_meta: list[Any], custom_sections: dict[str, Any]
+) -> list[Any]:
+    """Give every custom section a non-default metadata entry.
+
+    The parser fills customSections but not sectionMeta, and API clients
+    that leave out isDefault get True. Templates only render custom
+    sections whose metadata exists with isDefault False. Entries that
+    aren't objects are left for schema validation to reject.
+    """
+    # A key that isn't a string is left for schema validation to reject.
+    synced = [
+        {**meta, "isDefault": False}
+        if isinstance(meta, dict)
+        and isinstance(meta.get("key"), str)
+        and meta.get("isDefault", True)
+        and meta["key"] not in _DEFAULT_SECTION_KEYS
+        else meta
+        for meta in section_meta
+    ]
+    entries = [meta for meta in synced if isinstance(meta, dict)]
+    known_keys = {meta["key"] for meta in entries if isinstance(meta.get("key"), str)}
+    # The builder acts on sections by id, and data written through the API can
+    # store an id that differs from its key, so an added id must be unused.
+    used_ids = {meta["id"] for meta in entries if isinstance(meta.get("id"), str)}
+    # Raw stored rows can carry decimal orders (6.0); bool is not an order, and
+    # NaN or infinity can't be turned into one (schema validation rejects them).
+    orders = [
+        meta.get("order")
+        for meta in entries
+        if isinstance(meta.get("order"), (int, float))
+        and not isinstance(meta.get("order"), bool)
+        and math.isfinite(meta.get("order"))
+    ]
+    next_order = int(max(orders, default=0)) + 1
+    for key, section in custom_sections.items():
+        section_type = section.get("sectionType") if isinstance(section, dict) else None
+        if key in known_keys or key in _DEFAULT_SECTION_KEYS or not section_type:
+            continue
+        section_id, suffix = key, 2
+        while section_id in used_ids:
+            section_id, suffix = f"{key}_{suffix}", suffix + 1
+        used_ids.add(section_id)
+        synced.append(
+            {
+                "id": section_id,
+                "key": key,
+                "displayName": _custom_section_display_name(key),
+                "sectionType": section_type,
+                "isDefault": False,
+                "isVisible": True,
+                "order": next_order,
+            }
+        )
+        next_order += 1
+    return synced
+
 
 def normalize_resume_data(data: dict[str, Any]) -> dict[str, Any]:
     """Ensure resume data has section metadata (migration helper).
 
     This function is used for lazy migration of existing resumes
-    that don't have sectionMeta or customSections fields.
+    that don't have sectionMeta or customSections fields, and adds
+    the missing metadata for custom sections.
     """
     if not data.get("sectionMeta"):
         # Use deepcopy to avoid shared mutable reference bug
@@ -399,6 +606,12 @@ def normalize_resume_data(data: dict[str, Any]) -> dict[str, Any]:
         data["sectionMeta"] = copy.deepcopy(DEFAULT_SECTION_META)
     if "customSections" not in data:
         data["customSections"] = {}
+    if isinstance(data["sectionMeta"], list) and isinstance(
+        data["customSections"], dict
+    ):
+        data["sectionMeta"] = _sync_custom_section_meta(
+            data["sectionMeta"], data["customSections"]
+        )
     return data
 
 
@@ -431,7 +644,10 @@ class ResumeUploadResponse(BaseModel):
     request_id: str
     resume_id: str
     processing_status: Literal["pending", "processing", "ready", "failed"] = "pending"
+    # Why the AI parse failed, when it did (see app.services.processing_errors).
+    processing_error: str | None = None
     is_master: bool = False
+    is_default_master: bool = False
 
 
 class RawResume(BaseModel):
@@ -442,6 +658,8 @@ class RawResume(BaseModel):
     content_type: str = "md"
     created_at: str
     processing_status: str = "pending"  # pending, processing, ready, failed
+    # Why the last AI parse failed (see app.services.processing_errors), else None.
+    processing_error: str | None = None
 
 
 class InterviewPrepQuestion(BaseModel):
@@ -481,6 +699,10 @@ class ResumeFetchData(BaseModel):
     interview_prep: InterviewPrepData | None = None
     parent_id: str | None = None  # For determining if resume is tailored
     title: str | None = None
+    is_master: bool = False
+    is_default_master: bool = False
+    # None until the resume is formatted in the builder (= the default template).
+    template_settings: "TemplateSettings | None" = None
 
 
 class ResumeFetchResponse(BaseModel):
@@ -490,17 +712,25 @@ class ResumeFetchResponse(BaseModel):
     data: ResumeFetchData
 
 
+class ResumePhotoResponse(BaseModel):
+    """A resume's photo: a JPEG data URL, or None when it has none."""
+
+    photo: str | None = None
+
+
 class ResumeSummary(BaseModel):
     """Summary details for listing resumes."""
 
     resume_id: str
     filename: str | None = None
     is_master: bool = False
+    is_default_master: bool = False
     parent_id: str | None = None
     processing_status: str = "pending"
     created_at: str
     updated_at: str
     title: str | None = None
+    template_settings: "TemplateSettings | None" = None
 
 
 class ResumeListResponse(BaseModel):
@@ -510,12 +740,33 @@ class ResumeListResponse(BaseModel):
     data: list[ResumeSummary]
 
 
+class SetDefaultMasterResponse(BaseModel):
+    """Response after switching the default master resume."""
+
+    resume_id: str
+    is_default_master: bool
+
+
+class DuplicateResumeResponse(BaseModel):
+    """Response after duplicating a resume."""
+
+    resume_id: str
+    title: str
+    is_master: bool
+    is_default_master: bool
+    parent_id: str | None = None
+
+
 # Job Description Models
 class JobUploadRequest(BaseModel):
     """Request to upload job descriptions."""
 
     job_descriptions: list[str]
     resume_id: str | None = None
+    # The role and company the user confirmed or corrected, for a single
+    # description. They win over what tailoring extracts for the tracker card.
+    role: str | None = Field(None, max_length=200)
+    company: str | None = Field(None, max_length=200)
 
 
 class JobUploadResponse(BaseModel):
@@ -527,12 +778,166 @@ class JobUploadResponse(BaseModel):
 
 
 # Improvement Models
+ResumeTemplate = Literal[
+    "swiss-single",
+    "swiss-two-column",
+    "modern",
+    "modern-two-column",
+    "latex",
+    "clean",
+    "vivid",
+    "vivid-single",
+    "modern-deedy",
+    "deedy",
+]
+
+
+class TemplateMargins(BaseModel):
+    """Page margins in mm."""
+
+    top: int = Field(10, ge=5, le=25)
+    bottom: int = Field(10, ge=5, le=25)
+    left: int = Field(10, ge=5, le=25)
+    right: int = Field(10, ge=5, le=25)
+
+
+class TemplateSpacing(BaseModel):
+    """Spacing levels (1-5)."""
+
+    section: int = Field(3, ge=1, le=5)
+    item: int = Field(2, ge=1, le=5)
+    lineHeight: int = Field(3, ge=1, le=5)
+
+
+class TemplateFontSize(BaseModel):
+    """Type scale levels (1-5) and font families."""
+
+    base: int = Field(3, ge=1, le=5)
+    headerScale: int = Field(3, ge=1, le=5)
+    headerFont: Literal["serif", "sans-serif", "mono"] = "serif"
+    bodyFont: Literal["serif", "sans-serif", "mono"] = "sans-serif"
+
+
+class TemplateListStyle(BaseModel):
+    """Pills or one comma-separated line, per list row of a resume."""
+
+    skills: Literal["pills", "comma"] = "pills"
+    languages: Literal["pills", "comma"] = "pills"
+    certifications: Literal["pills", "comma"] = "pills"
+    awards: Literal["pills", "comma"] = "pills"
+
+
+class TemplateSettings(BaseModel):
+    """A resume's saved formatting.
+
+    Mirrors TemplateSettings in apps/frontend/lib/types/template-settings.ts.
+    """
+
+    template: ResumeTemplate = "swiss-single"
+    pageSize: Literal["A4", "LETTER"] = "A4"
+    margins: TemplateMargins = Field(default_factory=TemplateMargins)
+    spacing: TemplateSpacing = Field(default_factory=TemplateSpacing)
+    fontSize: TemplateFontSize = Field(default_factory=TemplateFontSize)
+    compactMode: bool = False
+    showContactIcons: bool = False
+    accentColor: Literal["blue", "green", "orange", "red"] = "blue"
+    # How project links print: a boxed button, the bare address, or linked text.
+    linkStyle: Literal["chip", "url", "text"] = "chip"
+    listStyle: TemplateListStyle = Field(default_factory=TemplateListStyle)
+    # Orders saves from one builder session (a tab): `revision` counts up per session.
+    # A save older than the stored one from the same session is ignored, so that
+    # tab's requests arriving out of order cannot undo its newer choice. Saves from
+    # other sessions always apply (the last to arrive wins); no clocks involved.
+    session: str | None = Field(None, max_length=64)
+    revision: int = Field(0, ge=0)
+
+
+# ResumeFetchData is declared above TemplateSettings.
+ResumeFetchData.model_rebuild()
+ResumeFetchResponse.model_rebuild()
+ResumeSummary.model_rebuild()
+ResumeListResponse.model_rebuild()
+
+
+class PrintSettings(BaseModel):
+    """How a resume prints: the query of GET /resumes/{id}/pdf and of the print page.
+
+    The one list of print settings, their defaults and their allowed values. The
+    PDF route takes it as a query-parameter model; page fitting and the ATS render
+    build the print URL from it with ``to_query``.
+    """
+
+    template: ResumeTemplate = "swiss-single"
+    pageSize: Literal["A4", "LETTER"] = "A4"
+    marginTop: int = Field(10, ge=5, le=25)
+    marginBottom: int = Field(10, ge=5, le=25)
+    marginLeft: int = Field(10, ge=5, le=25)
+    marginRight: int = Field(10, ge=5, le=25)
+    sectionSpacing: int = Field(3, ge=1, le=5)
+    itemSpacing: int = Field(2, ge=1, le=5)
+    lineHeight: int = Field(3, ge=1, le=5)
+    fontSize: int = Field(3, ge=1, le=5)
+    headerScale: int = Field(3, ge=1, le=5)
+    headerFont: Literal["serif", "sans-serif", "mono"] = "serif"
+    bodyFont: Literal["serif", "sans-serif", "mono"] = "sans-serif"
+    compactMode: bool = False
+    showContactIcons: bool = False
+    accentColor: Literal["blue", "green", "orange", "red"] = "blue"
+    linkStyle: Literal["chip", "url", "text"] = "chip"
+    listSkills: Literal["pills", "comma"] = "pills"
+    listLanguages: Literal["pills", "comma"] = "pills"
+    listCertifications: Literal["pills", "comma"] = "pills"
+    listAwards: Literal["pills", "comma"] = "pills"
+    lang: str | None = Field(None, pattern=r"^[a-z]{2}(-[A-Z]{2})?$")
+
+    def to_query(self) -> dict[str, str]:
+        query: dict[str, str] = {}
+        for name, value in self.model_dump(
+            exclude_none=True, exclude={"cv_mode"}
+        ).items():
+            query[name] = str(value).lower() if isinstance(value, bool) else str(value)
+        return query
+
+
+class PageFitSettings(PrintSettings):
+    """Print settings used to measure page count, and how to read the count."""
+
+    # Academic CV mode: no page cap. Page fit and verification report the page count
+    # but never trim to a limit or raise an over-limit warning. Not a print setting,
+    # so it is not sent to the print route.
+    cv_mode: bool = False
+
+
 class ImproveResumeRequest(BaseModel):
     """Request to improve/tailor a resume."""
 
     resume_id: str
     job_id: str
     prompt_id: str | None = None
+    max_bullets_per_entry: int | None = Field(None, ge=1, le=10)
+    page_fit: PageFitSettings | None = None
+    # Page budget for page_fit; ignored without page_fit.
+    max_pages: int = Field(1, ge=1, le=5)
+    # Client-chosen id for GET /resumes/improve/progress/{id} (live stages).
+    progress_id: str | None = Field(None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class BulletSelectionSummary(BaseModel):
+    """What the harness kept/dropped when tailoring from a long master."""
+
+    max_per_entry: int | None  # None = no per-entry cap
+    # Page cap used for page fit; None = no cap (page fit skipped, or cv_mode).
+    max_pages: int | None = None
+    bullets_before: int
+    bullets_after: int
+    trimmed_for_fit: int = 0
+    scoring: Literal["llm", "keyword_fallback"]
+    page_fit: Literal["fits", "trimmed", "over", "unavailable", "skipped"]
+    final_pages: int | None = None
+    # Re-render of the rewritten result: "ok" = final_pages measures it, "skipped" =
+    # it could not be rendered (final_pages is then the pre-rewrite measurement),
+    # None = no final check applies (page fit skipped, over or unavailable).
+    final_check: Literal["ok", "skipped"] | None = None
 
 
 class ImprovementSuggestion(BaseModel):
@@ -583,11 +988,25 @@ class ATSSubScores(BaseModel):
     skills_coverage: float = Field(
         default=0.0, ge=0.0, le=100.0, description="JD skills matched in resume (0–100)"
     )
+    title_match: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="Posting's exact job title in headline/summary (0–100); "
+        "None when the posting has no title",
+    )
     section_completeness: float = Field(
         default=0.0,
         ge=0.0,
         le=100.0,
-        description="Key resume sections present (0–100)",
+        description="Contact info + visible key resume sections present (0–100)",
+    )
+    date_consistency: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="Share of dates in the dominant format (0–100); "
+        "None when the resume has fewer than two dates",
     )
 
 
@@ -615,34 +1034,19 @@ class ATSScore(BaseModel):
     )
 
 
-class RefinementStats(BaseModel):
-    """Statistics from the multi-pass refinement process."""
+class ATSScoreRecord(BaseModel):
+    """Last calculated ATS score of a saved tailored resume."""
 
-    passes_completed: int = Field(default=0, ge=0, description="Number of passes run")
-    keywords_injected: int = Field(
-        default=0, ge=0, description="Number of keywords injected"
-    )
-    ai_phrases_removed: list[str] = Field(
-        default_factory=list, description="List of AI phrases that were removed"
-    )
-    alignment_violations_fixed: int = Field(
-        default=0, ge=0, description="Number of alignment violations corrected"
-    )
-    initial_match_percentage: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=100.0,
-        description="Keyword match before refinement",
-    )
-    final_match_percentage: float = Field(
-        default=0.0, ge=0.0, le=100.0, description="Keyword match after refinement"
-    )
+    score: ATSScore
+    calculated_at: str = Field(description="UTC ISO-8601 time of the calculation")
 
 
 class ImproveResumeData(BaseModel):
     """Data payload for improve response."""
 
     request_id: str
+    preview_id: str | None = None
+    preview_expires_at: str | None = None
     resume_id: str | None = Field(
         default=None,
         description="Null for preview responses; populated when the tailored resume is persisted.",
@@ -666,6 +1070,17 @@ class ImproveResumeData(BaseModel):
     # ATS score breakdown
     ats_score: "ATSScore | None" = None
 
+    # Harness bullet selection summary (None unless max_bullets_per_entry or page_fit was requested)
+    bullet_selection: BulletSelectionSummary | None = None
+
+    # Writing critique: score from the code rules, critic notes, rewrite counts
+    writing: WritingReport | None = None
+
+    # Keyword forcing: where each applied keyword landed, and the keywords the
+    # user forced (they lead interview prep)
+    keyword_placements: list[KeywordPlacement] = Field(default_factory=list)
+    forced_keywords: list[str] = Field(default_factory=list)
+
     # Warning and status fields for transparency
     warnings: list[str] = Field(default_factory=list)
     refinement_attempted: bool = False
@@ -684,8 +1099,21 @@ class ImproveResumeConfirmRequest(BaseModel):
 
     resume_id: str
     job_id: str
+    preview_id: str | None = None
     improved_data: ResumeData
     improvements: list[ImprovementSuggestion]
+    # Keywords the user forced into this preview; stored on the job link.
+    forced_keywords: list[str] = Field(default_factory=list, max_length=30)
+    # Confirmed ("I have this") keywords to add to the master's skills list.
+    master_skills_to_add: list[str] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="after")
+    def _validate_source_budget(self) -> "ImproveResumeConfirmRequest":
+        # A preview-sized resume remains confirmable when suggestions/IDs are
+        # added to its envelope. Each independently bounded source stays capped.
+        validate_source_size(self.improved_data.model_dump(mode="json"))
+        validate_source_size(self.model_dump(mode="json", exclude={"improved_data"}))
+        return self
 
 
 # Config Models
@@ -707,6 +1135,11 @@ class LLMConfigRequest(BaseModel):
     # Strictly typed so invalid values are rejected at the boundary (422)
     # rather than corrupting config.json and crashing later reads.
     reasoning_effort: Literal["minimal", "low", "medium", "high", ""] | None = None
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: Any) -> Any:
+        return normalize_provider(value)
 
 
 class LLMConfigResponse(BaseModel):
@@ -881,13 +1314,32 @@ class HealthResponse(BaseModel):
 
 
 class StatusResponse(BaseModel):
-    """Application status response."""
+    """Application status response.
+
+    In agent mode the user's coding agent does the AI work, so ``llm_configured``
+    and ``llm_healthy`` stay false and ``status`` is ``ready`` as soon as a master
+    resume exists.
+    """
 
     status: str
     llm_configured: bool
     llm_healthy: bool
+    agent_mode: bool = Field(
+        default=False,
+        description=(
+            "True when the 'agent' provider is selected: the user's coding agent "
+            "does the AI work through the resume-matcher command or MCP, and the "
+            "app makes no model calls of its own."
+        ),
+    )
     has_master_resume: bool
     database_stats: dict[str, Any]
+    request_timeout_seconds: float = Field(
+        description=(
+            "How long the server lets one AI operation run with the configured "
+            "model. The web app waits this long before giving up on a request."
+        ),
+    )
 
 
 # Diff-Based Improvement Models
@@ -925,3 +1377,62 @@ class ImproveDiffResult(BaseModel):
 
     changes: list[ResumeChange] = Field(default_factory=list)
     strategy_notes: str = Field(default="")
+
+
+# Single Queue Models
+MAX_QUEUE_COOLDOWN_SECONDS = 60
+
+
+class JobQueueAddRequest(BaseModel):
+    """Request to queue a single job description for background tailoring."""
+
+    resume_id: str
+    job_description: str
+    role: str | None = None
+    company: str | None = None
+    job_req_id: str | None = None
+    # Cooldown after this item; bounded so one request cannot stall the worker.
+    rate_limit_seconds: float = Field(
+        default=5.0, ge=0, le=MAX_QUEUE_COOLDOWN_SECONDS, allow_inf_nan=False
+    )
+    prompt_id: str | None = None
+    # The same length options as ImproveResumeRequest.
+    max_bullets_per_entry: int | None = Field(None, ge=1, le=10)
+    page_fit: PageFitSettings | None = None
+    # Page budget for page_fit; ignored without page_fit.
+    max_pages: int = Field(1, ge=1, le=5)
+
+
+class JobQueueItemResponse(BaseModel):
+    """Item in the tailoring queue."""
+
+    item_id: str
+    resume_id: str
+    job_description_snippet: str
+    role: str
+    company: str
+    job_req_id: str
+    status: str
+    tailored_resume_id: str | None = None
+    title: str | None = None
+    job_id: str | None = None
+    error: str | None = None
+    rate_limit_seconds: float
+    # What the length options did to a finished job; None when it had none.
+    bullet_selection: BulletSelectionSummary | None = None
+    created_at: str
+    updated_at: str
+
+
+class JobMetadataParseRequest(BaseModel):
+    """Request to parse metadata (role, company, id) from job description."""
+
+    job_description: str
+
+
+class JobMetadataParseResponse(BaseModel):
+    """Extracted metadata from a job description."""
+
+    role: str
+    company: str
+    job_req_id: str

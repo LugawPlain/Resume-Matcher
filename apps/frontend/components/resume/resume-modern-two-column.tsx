@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mail, Phone, MapPin, Globe, Linkedin, Github, ExternalLink } from 'lucide-react';
+import { Mail, Phone, MapPin, Globe, Linkedin, Github } from 'lucide-react';
 import type {
   ResumeData,
   ResumeSectionHeadings,
@@ -7,13 +7,22 @@ import type {
 } from '@/components/dashboard/resume-component';
 import { getSortedSections, getSectionMeta } from '@/lib/utils/section-helpers';
 import { formatDateRange } from '@/lib/utils';
+import { groupSkills, isPlainSkillList } from '@/lib/utils/skill-groups';
 import { DynamicResumeSection } from './dynamic-resume-section';
 import { DescriptionList } from './description-list';
+import { EarlierExperience, splitCondensed } from './earlier-experience';
+import { RESUME_SECTION, RESUME_SECTION_TITLE, resumeItem } from './page-break-attrs';
+import { ProjectLink } from './project-link';
+import { TagList } from './tag-list';
 import baseStyles from './styles/_base.module.css';
 import styles from './styles/modern-two-column.module.css';
+import { ResumePhoto, photoHeaderClass } from './resume-photo';
 
 interface ResumeModernTwoColumnProps {
+  earlierExperienceLabel?: string;
   data: ResumeData;
+  /** A photo CV's photo (a data URL); null or absent for none. */
+  photo?: string | null;
   showContactIcons?: boolean;
   sectionHeadings?: Partial<ResumeSectionHeadings>;
   fallbackLabels?: Partial<ResumeFallbackLabels>;
@@ -32,18 +41,18 @@ interface ResumeModernTwoColumnProps {
  */
 export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
   data,
+  photo,
   showContactIcons = false,
   sectionHeadings,
   fallbackLabels,
+  earlierExperienceLabel,
 }) => {
   const { personalInfo, summary, workExperience, education, personalProjects, additional } = data;
 
   // Drop blank/whitespace-only entries so empty lines (e.g. from editing in the
   // builder) never render in the resume or PDF (issue #763).
-  const technicalSkills =
-    additional?.technicalSkills?.filter(
-      (item): item is string => typeof item === 'string' && item.trim() !== ''
-    ) ?? [];
+  // "Label: a, b" lines and "---" breaks lay the skills out in rows (see groupSkills).
+  const skillRows = groupSkills(additional?.technicalSkills ?? []);
   const languages =
     additional?.languages?.filter(
       (item): item is string => typeof item === 'string' && item.trim() !== ''
@@ -148,7 +157,7 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
   return (
     <>
       {/* Header */}
-      <div className={baseStyles['resume-header']}>
+      <div className={`${baseStyles['resume-header']}${photoHeaderClass(photo, false)}`}>
         <h1 className={`${baseStyles['resume-name']} ${styles.nameAccent}`}>
           {personalInfo?.name || nameFallback}
         </h1>
@@ -165,6 +174,7 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
             {renderContactDetail('GitHub', personalInfo.github)}
           </div>
         )}
+        <ResumePhoto src={photo} />
       </div>
 
       {/* Two-Column Grid */}
@@ -173,8 +183,8 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
         <div className={styles.mainColumn}>
           {/* Summary Section */}
           {isSectionVisible('summary') && summary && (
-            <div className={baseStyles['resume-section']}>
-              <h3 className={styles.sectionTitleAccent}>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+              <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitleAccent}>
                 {getSectionDisplayName('summary', headingFallbacks.summary)}
               </h3>
               <p className={`text-justify ${baseStyles['resume-text']}`}>{summary}</p>
@@ -183,13 +193,17 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
 
           {/* Experience Section */}
           {isSectionVisible('workExperience') && workExperience && workExperience.length > 0 && (
-            <div className={baseStyles['resume-section']}>
-              <h3 className={styles.sectionTitleAccent}>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+              <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitleAccent}>
                 {getSectionDisplayName('workExperience', headingFallbacks.experience)}
               </h3>
               <div className={baseStyles['resume-items']}>
-                {workExperience.map((exp) => (
-                  <div key={exp.id} className={baseStyles['resume-item']}>
+                {splitCondensed(workExperience).full.map((exp) => (
+                  <div
+                    key={exp.id}
+                    {...resumeItem(exp.description)}
+                    className={baseStyles['resume-item']}
+                  >
                     <div
                       className={`flex justify-between items-baseline ${baseStyles['resume-row-tight']}`}
                     >
@@ -215,6 +229,12 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
                     />
                   </div>
                 ))}
+                {splitCondensed(workExperience).condensed.length > 0 && (
+                  <EarlierExperience
+                    items={splitCondensed(workExperience).condensed}
+                    label={earlierExperienceLabel}
+                  />
+                )}
               </div>
             </div>
           )}
@@ -223,13 +243,17 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
           {isSectionVisible('personalProjects') &&
             personalProjects &&
             personalProjects.length > 0 && (
-              <div className={baseStyles['resume-section']}>
-                <h3 className={styles.sectionTitleAccent}>
+              <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+                <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitleAccent}>
                   {getSectionDisplayName('personalProjects', headingFallbacks.projects)}
                 </h3>
                 <div className={baseStyles['resume-items']}>
                   {personalProjects.map((project) => (
-                    <div key={project.id} className={baseStyles['resume-item']}>
+                    <div
+                      key={project.id}
+                      {...resumeItem(project.description)}
+                      className={baseStyles['resume-item']}
+                    >
                       <div
                         className={`flex justify-between items-baseline ${baseStyles['resume-row-tight']}`}
                       >
@@ -237,41 +261,9 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
                           <h4 className={baseStyles['resume-item-title-sm']}>{project.name}</h4>
                           {(project.github || project.website) && (
                             <span className="flex gap-1">
-                              {project.github && (
-                                <a
-                                  href={
-                                    project.github.startsWith('http')
-                                      ? project.github
-                                      : `https://${project.github}`
-                                  }
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className={baseStyles['resume-link-pill']}
-                                >
-                                  <Github size={9} />
-                                  {project.github
-                                    .replace(/^https?:\/\//, '')
-                                    .replace(/^www\./, '')
-                                    .replace(/\/$/, '')}
-                                </a>
-                              )}
+                              {project.github && <ProjectLink kind="github" url={project.github} />}
                               {project.website && (
-                                <a
-                                  href={
-                                    project.website.startsWith('http')
-                                      ? project.website
-                                      : `https://${project.website}`
-                                  }
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className={baseStyles['resume-link-pill']}
-                                >
-                                  <ExternalLink size={9} />
-                                  {project.website
-                                    .replace(/^https?:\/\//, '')
-                                    .replace(/^www\./, '')
-                                    .replace(/\/$/, '')}
-                                </a>
+                                <ProjectLink kind="website" url={project.website} />
                               )}
                             </span>
                           )}
@@ -302,8 +294,10 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
 
           {/* Certifications/Training - Main column */}
           {isSectionVisible('additional') && certificationsTraining.length > 0 && (
-            <div className={baseStyles['resume-section']}>
-              <h3 className={styles.sectionTitleAccent}>{headingFallbacks.certifications}</h3>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+              <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitleAccent}>
+                {headingFallbacks.certifications}
+              </h3>
               <ul className={`ml-4 ${baseStyles['resume-list']} ${baseStyles['resume-text-xs']}`}>
                 {certificationsTraining.map((cert, index) => (
                   <li key={index} className="flex">
@@ -325,15 +319,16 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
         <div className={styles.sidebarColumn}>
           {/* Education Section */}
           {isSectionVisible('education') && education && education.length > 0 && (
-            <div className={baseStyles['resume-section']}>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
               <h3
+                {...RESUME_SECTION_TITLE}
                 className={`${baseStyles['resume-section-title-sm']} text-[var(--resume-accent-primary)]`}
               >
                 {getSectionDisplayName('education', headingFallbacks.education)}
               </h3>
               <div className={baseStyles['resume-stack']}>
                 {education.map((edu) => (
-                  <div key={edu.id}>
+                  <div key={edu.id} {...resumeItem()}>
                     <h4
                       className={`${baseStyles['resume-item-title-sm']} ${baseStyles['sidebar-text-wrap']}`}
                     >
@@ -360,27 +355,42 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
           )}
 
           {/* Skills Section */}
-          {isSectionVisible('additional') && technicalSkills.length > 0 && (
-            <div className={baseStyles['resume-section']}>
+          {isSectionVisible('additional') && skillRows.length > 0 && (
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
               <h3
+                {...RESUME_SECTION_TITLE}
                 className={`${baseStyles['resume-section-title-sm']} text-[var(--resume-accent-primary)]`}
               >
                 {headingFallbacks.skills}
               </h3>
-              <div className="flex flex-wrap gap-1">
-                {technicalSkills.map((skill, index) => (
-                  <span key={index} className={baseStyles['resume-skill-pill']}>
-                    {skill}
-                  </span>
-                ))}
-              </div>
+              {isPlainSkillList(skillRows) ? (
+                <div>
+                  <TagList items={skillRows[0].items} row="skills" tight />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {skillRows.map((row, rowIndex) => (
+                    <div key={rowIndex} {...resumeItem()}>
+                      {row.label && (
+                        <p className={`${baseStyles['resume-text-xs']} font-bold mb-0.5`}>
+                          {row.label}:
+                        </p>
+                      )}
+                      <div>
+                        <TagList items={row.items} row="skills" tight />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
           {/* Languages Section */}
           {isSectionVisible('additional') && languages.length > 0 && (
-            <div className={baseStyles['resume-section']}>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
               <h3
+                {...RESUME_SECTION_TITLE}
                 className={`${baseStyles['resume-section-title-sm']} text-[var(--resume-accent-primary)]`}
               >
                 {headingFallbacks.languages}
@@ -391,8 +401,9 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
 
           {/* Awards Section */}
           {isSectionVisible('additional') && awards.length > 0 && (
-            <div className={baseStyles['resume-section']}>
+            <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
               <h3
+                {...RESUME_SECTION_TITLE}
                 className={`${baseStyles['resume-section-title-sm']} text-[var(--resume-accent-primary)]`}
               >
                 {headingFallbacks.awards}
@@ -410,8 +421,9 @@ export const ResumeModernTwoColumn: React.FC<ResumeModernTwoColumnProps> = ({
           {/* Links Section */}
           {personalInfo &&
             (personalInfo.website || personalInfo.linkedin || personalInfo.github) && (
-              <div className={baseStyles['resume-section']}>
+              <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
                 <h3
+                  {...RESUME_SECTION_TITLE}
                   className={`${baseStyles['resume-section-title-sm']} text-[var(--resume-accent-primary)]`}
                 >
                   {headingFallbacks.links}

@@ -22,6 +22,10 @@
   font-size: var(--font-size-base);
   line-height: var(--line-height);
   color: var(--resume-text-body);
+  /* Unhinted, fractional glyph widths. Chromium on Linux (the PDF renderer in
+     Docker) otherwise rounds each glyph to whole pixels, so the same font wraps
+     lines differently in the PDF than in the preview. */
+  text-rendering: geometricPrecision;
   /* Use CSS variables for padding - these can be customized via inline styles */
   padding: var(--margin-top) var(--margin-right) var(--margin-bottom) var(--margin-left);
 }
@@ -29,6 +33,33 @@
 .resume-header {
   margin-bottom: var(--section-gap);
   padding-bottom: calc(var(--item-gap) * 1.25);
+}
+
+/* Photo CVs: the photo sits in the header's top-right corner at 35:45, the
+   passport format. The header makes room for it, on both sides when its text is
+   centred so the name stays centred on the page. Sizes are in mm so the preview
+   and the PDF match. */
+.resume-photo-header {
+  --resume-photo-width: 27mm;
+  position: relative;
+  /* The minimum height is the content's, so the header's bottom padding and
+     rule always come below the photo, never under it. */
+  box-sizing: content-box;
+  padding-inline-end: calc(var(--resume-photo-width) + 4mm);
+  min-height: calc(var(--resume-photo-width) * 45 / 35);
+}
+
+.resume-photo-header-centered {
+  padding-inline-start: calc(var(--resume-photo-width) + 4mm);
+}
+
+.resume-photo {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: var(--resume-photo-width);
+  aspect-ratio: 35 / 45;
+  object-fit: cover;
 }
 
 .resume-name {
@@ -141,8 +172,41 @@
   color: var(--resume-text-body);
   border: 1px solid var(--resume-border-secondary);
   border-radius: 4px;
-  /* Prevent mid-word breaks on skill tags */
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Tag list (TagList): pills in the text flow, so they share a baseline with a
+   row label. The separator is transparent rather than visually hidden: Chromium
+   leaves clipped, zero-size and opacity: 0 text out of the PDF, and the comma
+   must reach the PDF text layer so an ATS reads "Python, Java, Go". */
+.resume-tag-list .resume-skill-pill {
+  display: inline-block;
+  margin-bottom: 0.25rem;
+}
+
+.resume-tag-separator {
+  color: transparent;
+}
+
+/* Tight lists (TagList `tight`, the two-column sidebars): pills 0.25rem apart. The
+   separator's box is exactly that wide, and its comma overflows it, still
+   transparent: overflowing text is painted, so it stays in the PDF text layer,
+   where clipped text would not. A pill and the separator after it don't break
+   apart, so a row never starts with the separator's gap. The pill's own text
+   still wraps, or a name wider than the sidebar would run out of it. */
+.resume-tag-item {
   white-space: nowrap;
+}
+
+.resume-tag-item .resume-skill-pill {
+  white-space: normal;
+}
+
+.resume-tag-list[data-tight] .resume-tag-separator {
+  display: inline-block;
+  width: 0.25rem;
+  white-space: pre;
 }
 
 /* Link pill - styled clickable link with icon support */
@@ -161,6 +225,77 @@
 
 .resume-link-pill:hover {
   background-color: var(--resume-accent-bg);
+}
+
+/*
+ * Project links print in one of three styles, chosen on the resume root
+ * (data-link-style, from the template settings): chip (the pill above, with an
+ * icon), url (the bare address as a plain underlined link) or text (a word,
+ * "GitHub" or the host name, linked). Hidden parts are display: none, so they
+ * stay out of the PDF text layer; the href is the same in every style.
+ */
+.resume-link-label {
+  display: none;
+}
+
+.resume-body[data-link-style='url'] .resume-link-pill,
+.resume-body[data-link-style='text'] .resume-link-pill {
+  font-family: inherit;
+  font-size: inherit;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.resume-body[data-link-style='url'] .resume-link-icon,
+.resume-body[data-link-style='text'] .resume-link-icon,
+.resume-body[data-link-style='text'] .resume-link-url {
+  display: none;
+}
+
+.resume-body[data-link-style='text'] .resume-link-label {
+  display: inline;
+}
+
+/*
+ * A list row (data-list-row on a TagList) prints as pills unless the resume
+ * root asks for commas on that row (data-list-<row>="comma"): then the pills
+ * lose their boxes and the separators, transparent until now, show.
+ */
+.resume-body[data-list-skills='comma'] [data-list-row='skills'] .resume-skill-pill,
+.resume-body[data-list-languages='comma'] [data-list-row='languages'] .resume-skill-pill,
+.resume-body[data-list-certifications='comma'] [data-list-row='certifications'] .resume-skill-pill,
+.resume-body[data-list-awards='comma'] [data-list-row='awards'] .resume-skill-pill {
+  display: inline;
+  margin-bottom: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+
+.resume-body[data-list-skills='comma'] [data-list-row='skills'] .resume-tag-separator,
+.resume-body[data-list-languages='comma'] [data-list-row='languages'] .resume-tag-separator,
+.resume-body[data-list-certifications='comma'] [data-list-row='certifications'] .resume-tag-separator,
+.resume-body[data-list-awards='comma'] [data-list-row='awards'] .resume-tag-separator {
+  display: inline;
+  width: auto;
+  color: inherit;
+  white-space: normal;
+}
+
+/* With commas a tight list is plain text: it wraps after any comma or space.
+   Held together like the pills, it would stay on one line and leave the sidebar. */
+.resume-body[data-list-skills='comma'] [data-list-row='skills'] .resume-tag-item,
+.resume-body[data-list-languages='comma'] [data-list-row='languages'] .resume-tag-item,
+.resume-body[data-list-certifications='comma'] [data-list-row='certifications'] .resume-tag-item,
+.resume-body[data-list-awards='comma'] [data-list-row='awards'] .resume-tag-item {
+  white-space: normal;
 }
 
 /* Resume Section Styles */
@@ -212,26 +347,31 @@
 .resume-items {
   display: flex;
   flex-direction: column;
-  gap: var(--item-gap);
+  /* The item gap twice: entries here have no margin (see .resume-items > .resume-item). */
+  gap: calc(var(--item-gap) * 2);
 }
 
 /* Individual item within a section */
 .resume-item {
   margin-bottom: var(--item-gap);
-  /* Prevent items from splitting across pages/columns in PDF and print output */
-  break-inside: avoid;
-  page-break-inside: avoid;
-  -webkit-column-break-inside: avoid;
-  -moz-column-break-inside: avoid;
+  /* Page breaks: see [data-resume-item] in app/(default)/css/globals.css. */
 }
 
 .resume-item:last-child {
   margin-bottom: 0;
 }
 
+/* Chromium mis-paginates a flex column whose items have margins: when an entry's
+   bottom margin crosses the page end, it moves the whole section to the next page,
+   leaving a blank gap. So entries in a list are spaced by the list's gap instead. */
+.resume-items > .resume-item {
+  margin-bottom: 0;
+}
+
 .resume-link {
   color: var(--resume-text-primary);
   text-decoration: none;
+  overflow-wrap: anywhere;
 }
 
 .resume-link:hover {
@@ -275,18 +415,6 @@
 }
 
 @media print {
-  /* Ensure the main resume container respects page boundaries */
-  .resume-body {
-    page-break-inside: avoid !important;
-    break-inside: avoid-page !important;
-  }
-
-  /* Avoid breaking individual resume items across pages */
-  .resume-item {
-    break-inside: avoid !important;
-    page-break-inside: avoid !important;
-  }
-
   /* Prevent section titles from being separated from their content */
   .resume-section-title,
   .resume-section-title-sm {

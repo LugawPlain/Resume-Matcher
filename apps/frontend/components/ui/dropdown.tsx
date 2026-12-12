@@ -1,7 +1,10 @@
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
-import { ChevronDown } from 'lucide-react';
+import * as React from 'react';
+import type { SwissSelect } from './select';
+import { DROPDOWN_LABEL_CLASS, DROPDOWN_TRIGGER_CLASS } from './dropdown-style';
+import { CaretDown } from '@/components/ui/icons/caret-down';
+import { cn } from '@/lib/utils';
 import { useTranslations } from '@/lib/i18n';
 
 export interface DropdownOption {
@@ -10,145 +13,131 @@ export interface DropdownOption {
   description?: string;
 }
 
-interface DropdownProps {
+export interface DropdownProps {
   options: DropdownOption[];
   value: string;
   onChange: (value: string) => void;
   label?: string;
+  /** Keep the label for assistive technology only, where the row around it says what it is. */
+  hideLabel?: boolean;
   description?: string;
+  /** Shown, and nothing is marked selected, when `value` matches no option. */
+  placeholder?: string;
   disabled?: boolean;
   className?: string;
 }
 
-export function Dropdown({
+type Loaded = typeof SwissSelect;
+let loadedSelect: Loaded | null = null;
+let loadingSelect: Promise<Loaded | null> | null = null;
+
+function loadSelect(): Promise<Loaded | null> {
+  loadingSelect ??= import('./select')
+    .then((module) => (loadedSelect = module.SwissSelect))
+    .catch((error: unknown) => {
+      console.warn('Select failed to load; keeping the native select.', error);
+      return null;
+    });
+  return loadingSelect;
+}
+
+/** A native select drawn like the Swiss trigger, until ui-sdk's Select has loaded. */
+function NativeSelect({
   options,
   value,
   onChange,
   label,
+  hideLabel = false,
   description,
+  placeholder,
   disabled = false,
-  className = '',
-}: DropdownProps) {
+  className,
+  selectRef,
+}: DropdownProps & { selectRef: React.Ref<HTMLSelectElement> }) {
   const { t } = useTranslations();
-  const [isOpen, setIsOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  // Stable id wiring the trigger's aria-controls to the popup's id, and
-  // the popup's role="menu" to its role="menuitem" children.
-  const menuId = React.useId();
-
-  const selectedOption = options.find((opt) => opt.id === value);
-
-  // Close dropdown on outside click
-  useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
-      }
-    }
-
-    if (isOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
-    }
-  }, [isOpen]);
-
-  const handleSelect = (optionId: string) => {
-    onChange(optionId);
-    setIsOpen(false);
-  };
+  const id = React.useId();
+  const descriptionId = `${id}-description`;
+  const known = options.some((option) => option.id === value);
+  const placeholderText = placeholder ?? t('common.selectOption');
 
   return (
-    <div className={`space-y-1 ${className}`} ref={containerRef}>
+    <div className={cn('space-y-1', className)}>
       {label && (
-        <label className="font-mono text-xs font-bold uppercase tracking-wider text-ink-soft block">
+        <label htmlFor={id} className={hideLabel ? 'sr-only' : DROPDOWN_LABEL_CLASS}>
           {label}
         </label>
       )}
-
-      {description && <p className="text-sm text-ink-soft">{description}</p>}
-
+      {description && (
+        <p id={descriptionId} className="text-sm text-ink-soft">
+          {description}
+        </p>
+      )}
       <div className="relative">
-        {/* Trigger Button.
-            aria-haspopup="menu" matches the actual popup semantics: options
-            commit on click (not select-then-activate), which is a menu
-            pattern, not listbox. aria-controls wires the trigger to the
-            popup id so screen readers know they're linked. */}
-        <button
-          ref={buttonRef}
-          type="button"
-          onClick={() => setIsOpen(!isOpen)}
+        <select
+          ref={selectRef}
+          id={id}
+          value={known ? value : ''}
           disabled={disabled}
-          aria-haspopup="menu"
-          aria-expanded={isOpen}
-          aria-controls={isOpen ? menuId : undefined}
-          aria-label={label}
-          className="w-full flex items-center justify-between border border-black bg-white px-4 py-3 font-mono text-sm transition-all duration-150 ease-out shadow-sw-sm hover:shadow-none hover:translate-y-[2px] hover:translate-x-[2px] disabled:opacity-50 disabled:cursor-not-allowed rounded-none"
+          aria-label={label ? undefined : placeholderText}
+          aria-describedby={description ? descriptionId : undefined}
+          onChange={(event) => onChange(event.target.value)}
+          className={cn(
+            DROPDOWN_TRIGGER_CLASS,
+            'appearance-none truncate pr-9',
+            known ? 'font-bold text-ink' : 'text-steel'
+          )}
         >
-          <div className="flex-1 text-left min-w-0">
-            {selectedOption ? (
-              <div>
-                <div className="font-bold text-black truncate">{selectedOption.label}</div>
-                {selectedOption.description && (
-                  <div className="text-xs text-steel-grey mt-1 font-normal truncate">
-                    {selectedOption.description}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <span className="text-steel-grey">{t('common.selectOption')}</span>
-            )}
-          </div>
-          <ChevronDown
-            className={`w-4 h-4 transition-transform duration-200 ml-2 shrink-0 ${
-              isOpen ? 'rotate-180' : ''
-            }`}
-          />
-        </button>
-
-        {/* Dropdown Menu. Uses menuitemradio (not plain menuitem) because
-            this is a single-value selector, not a command menu — options
-            express a mutually-exclusive selection. aria-checked on the
-            selected item lets screen readers announce which option is
-            currently active. A full listbox pattern would also be valid
-            but needs arrow-key navigation + aria-activedescendant, which
-            is tracked as a follow-up. */}
-        {isOpen && (
-          <div
-            id={menuId}
-            role="menu"
-            aria-label={label}
-            className="absolute top-full left-0 right-0 mt-1 z-50 border border-black bg-white shadow-sw-default rounded-none"
-          >
-            <div className="max-h-64 overflow-y-auto">
-              {options.map((option, index) => (
-                <React.Fragment key={option.id}>
-                  <button
-                    role="menuitemradio"
-                    aria-checked={option.id === value}
-                    onClick={() => handleSelect(option.id)}
-                    className={`w-full px-4 py-3 text-left font-mono transition-colors duration-150 border border-black ${
-                      option.id === value
-                        ? 'bg-green-700 text-white'
-                        : 'bg-white text-black hover:bg-paper-tint'
-                    } ${index > 0 ? '-mt-[1px]' : ''} active:bg-paper-tint`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex-1">
-                        <div className="font-bold text-sm">{option.label}</div>
-                        {option.description && (
-                          <div className="text-xs mt-1 opacity-80">{option.description}</div>
-                        )}
-                      </div>
-                      {option.id === value && <div className="text-lg font-bold mt-0.5">✓</div>}
-                    </div>
-                  </button>
-                </React.Fragment>
-              ))}
-            </div>
-          </div>
-        )}
+          {!known && (
+            <option value="" disabled hidden>
+              {placeholderText}
+            </option>
+          )}
+          {options.map((option) => (
+            <option key={option.id} value={option.id}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <CaretDown
+          aria-hidden="true"
+          className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2"
+        />
       </div>
     </div>
   );
+}
+
+/**
+ * Swiss select. It paints as a native select drawn like the field, then becomes
+ * ui-sdk's Select (select.tsx) once that code has loaded after paint, which keeps
+ * ui-sdk's runtime out of every page's first load. The swap waits while the native
+ * one is in use (focused, or its list open), and if the code never arrives the
+ * native one stays, working.
+ */
+export function Dropdown(props: DropdownProps) {
+  const [Loaded, setLoaded] = React.useState<Loaded | null>(() => loadedSelect);
+  const nativeRef = React.useRef<HTMLSelectElement>(null);
+
+  React.useEffect(() => {
+    if (Loaded) return;
+    let cancelled = false;
+    const swap = (component: Loaded) => {
+      if (!cancelled) setLoaded(() => component);
+    };
+    void loadSelect().then((component) => {
+      if (!component || cancelled) return;
+      const native = nativeRef.current;
+      if (native && document.activeElement === native) {
+        native.addEventListener('blur', () => swap(component), { once: true });
+      } else {
+        swap(component);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [Loaded]);
+
+  if (Loaded) return <Loaded {...props} />;
+  return <NativeSelect {...props} selectRef={nativeRef} />;
 }

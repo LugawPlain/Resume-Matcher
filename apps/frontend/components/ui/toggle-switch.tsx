@@ -1,15 +1,13 @@
 'use client';
 
 import * as React from 'react';
+import { useTranslations } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 /**
- * Swiss International Style Toggle Switch Component
- *
- * Design Principles:
- * - Square corners (rounded-none on container, pill shape for toggle)
- * - High contrast states
- * - Clear label and description
+ * Swiss toggle: the row's label (sentence case, with an optional description)
+ * and a switch that spells its state out, an "Off | On" pair whose live half is
+ * filled ink. Clicking the label or either half flips it.
  */
 
 export interface ToggleSwitchProps {
@@ -18,6 +16,7 @@ export interface ToggleSwitchProps {
   label: string;
   description?: string;
   disabled?: boolean;
+  variant?: 'card' | 'inline';
   className?: string;
 }
 
@@ -27,53 +26,54 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
   label,
   description,
   disabled = false,
+  variant = 'card',
   className,
 }) => {
-  const labelId = React.useId();
-
-  const handleToggle = () => {
-    if (!disabled) {
-      onCheckedChange(!checked);
-    }
-  };
-
+  const { t } = useTranslations();
+  const switchId = React.useId();
+  const half = 'flex h-full items-center px-2 transition-colors';
   return (
     <div
       className={cn(
-        'flex items-center justify-between p-4 border border-black bg-white',
-        'shadow-sw-sm',
-        disabled && 'opacity-50 cursor-not-allowed',
+        'flex items-center justify-between gap-4',
+        variant === 'card' && 'border border-ink bg-white p-4 shadow-sw-nested',
+        disabled && 'cursor-not-allowed opacity-50',
         className
       )}
     >
-      <div className="flex-1 mr-4">
-        <div id={labelId} className="font-mono text-sm font-bold uppercase tracking-wider">
-          {label}
-        </div>
-        {description && <div className="font-sans text-xs text-steel-grey mt-1">{description}</div>}
-      </div>
+      <label htmlFor={switchId} className={cn('min-w-0 flex-1', !disabled && 'cursor-pointer')}>
+        <span className="block font-sans text-sm font-medium text-ink">{label}</span>
+        {description && (
+          <span className="mt-1 block font-sans text-xs text-steel">{description}</span>
+        )}
+      </label>
       <button
+        id={switchId}
         type="button"
         role="switch"
         aria-checked={checked}
-        aria-labelledby={labelId}
         disabled={disabled}
-        onClick={handleToggle}
+        onClick={() => !disabled && onCheckedChange(!checked)}
         className={cn(
-          'relative inline-flex h-6 w-12 shrink-0 cursor-pointer items-center',
-          'border-2 border-black transition-colors',
-          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2',
-          'disabled:cursor-not-allowed',
-          checked ? 'bg-blue-700' : 'bg-paper-tint'
+          'inline-flex h-8 shrink-0 items-stretch border border-ink bg-white font-mono text-xs uppercase tracking-wider',
+          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-canvas',
+          'disabled:cursor-not-allowed'
         )}
       >
         <span
-          className={cn(
-            'pointer-events-none block h-4 w-4 bg-white border border-black',
-            'transition-transform duration-200',
-            checked ? 'translate-x-6' : 'translate-x-1'
-          )}
-        />
+          aria-hidden="true"
+          data-state={checked ? 'idle' : 'live'}
+          className={cn(half, !checked ? 'bg-ink text-white' : 'text-steel')}
+        >
+          {t('common.off')}
+        </span>
+        <span
+          aria-hidden="true"
+          data-state={checked ? 'live' : 'idle'}
+          className={cn(half, 'border-l border-ink', checked ? 'bg-ink text-white' : 'text-steel')}
+        >
+          {t('common.on')}
+        </span>
       </button>
     </div>
   );

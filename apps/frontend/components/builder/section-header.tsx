@@ -2,11 +2,21 @@
 
 import React, { useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { Hint } from '@/components/ui/hint';
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { ChevronUp, ChevronDown, Trash2, Eye, EyeOff, Pencil, Check, X } from 'lucide-react';
+import { CaretUp } from '@/components/ui/icons/caret-up';
+import { CaretDown } from '@/components/ui/icons/caret-down';
+import { Trash } from '@/components/ui/icons/trash';
+import { Eye } from '@/components/ui/icons/eye';
+import { EyeSlash } from '@/components/ui/icons/eye-slash';
+import { PencilSimple } from '@/components/ui/icons/pencil-simple';
+import { Check } from '@/components/ui/icons/check';
+import { X } from '@/components/ui/icons/x';
+import { Copy } from '@/components/ui/icons/copy';
 import type { SectionMeta } from '@/components/dashboard/resume-component';
 import { useTranslations } from '@/lib/i18n';
+import { isImeComposing } from '@/lib/utils/keyboard';
 
 interface SectionHeaderProps {
   section: SectionMeta;
@@ -15,6 +25,8 @@ interface SectionHeaderProps {
   onMoveUp: () => void;
   onMoveDown: () => void;
   onToggleVisibility: () => void;
+  /** Custom sections only: renders a Copy button that duplicates the whole section. */
+  onDuplicate?: () => void;
   isFirst: boolean;
   isLast: boolean;
   canDelete: boolean;
@@ -29,6 +41,7 @@ interface SectionHeaderProps {
  * - Move up/down buttons for reordering
  * - Delete button with confirmation
  * - Visibility toggle
+ * - Optional duplicate button (custom sections)
  */
 export const SectionHeader: React.FC<SectionHeaderProps> = ({
   section,
@@ -37,6 +50,7 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
   onMoveUp,
   onMoveDown,
   onToggleVisibility,
+  onDuplicate,
   isFirst,
   isLast,
   canDelete,
@@ -65,20 +79,11 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       handleSaveEdit();
     } else if (e.key === 'Escape') {
       handleCancelEdit();
-    }
-  };
-
-  const handleDeleteClick = () => {
-    if (section.isDefault) {
-      // For default sections, just toggle visibility
-      onToggleVisibility();
-    } else {
-      // For custom sections, show confirmation
-      setShowDeleteConfirm(true);
     }
   };
 
@@ -87,71 +92,72 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
 
   return (
     <div
-      className={`space-y-0 border p-6 bg-white shadow-sw-default ${
-        isHidden ? 'border-dashed border-steel-grey opacity-60' : 'border-black'
+      className={`space-y-0 border p-6 bg-white shadow-sw-nested ${
+        isHidden ? 'border-dashed border-steel opacity-60' : 'border-ink'
       }`}
     >
       {/* Section Header */}
-      <div className="flex justify-between items-center border-b border-black pb-2 mb-4">
+      <div className="flex flex-wrap justify-between items-center gap-y-2 border-b border-ink pb-2 mb-4">
         {/* Section Name (editable) */}
         <div className="flex items-center gap-2">
           {isEditing ? (
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-3">
               <Input
                 value={editedName}
                 onChange={(e) => setEditedName(e.target.value)}
                 onKeyDown={handleKeyDown}
-                className="h-8 w-48 rounded-none border-black font-serif text-lg font-bold"
+                aria-label={t('builder.sectionHeader.renameSection')}
+                className="h-8 w-48 font-serif text-lg font-bold"
                 autoFocus
               />
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-green-700 hover:text-green-800 hover:bg-green-50"
-                onClick={handleSaveEdit}
-                aria-label={t('common.save')}
-                title={t('common.save')}
-              >
-                <Check className="w-4 h-4" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-steel-grey hover:text-ink-soft hover:bg-paper-tint"
-                onClick={handleCancelEdit}
-                aria-label={t('common.cancel')}
-                title={t('common.cancel')}
-              >
-                <X className="w-4 h-4" />
-              </Button>
+              <Hint label={t('common.save')}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-success hover:text-success-hover hover:bg-success-tint"
+                  onClick={handleSaveEdit}
+                  aria-label={t('common.save')}
+                >
+                  <Check aria-hidden="true" />
+                </Button>
+              </Hint>
+              <Hint label={t('common.cancel')}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-steel hover:text-ink-soft"
+                  onClick={handleCancelEdit}
+                  aria-label={t('common.cancel')}
+                >
+                  <X aria-hidden="true" />
+                </Button>
+              </Hint>
             </div>
           ) : (
             <>
               <h3 className="font-serif text-xl font-bold">{section.displayName}</h3>
               {!isPersonalInfo && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  // Visible 24×24 (matches the small inline pencil aesthetic
-                  // next to the section title), but the touch area is
-                  // extended to 44×44 via -inset-[10px] to meet WCAG 2.5.8.
-                  // The default Button overlay (-inset-1.5) only gives 36×36
-                  // for h-6 buttons; this override adds 4 more px per side.
-                  className="h-6 w-6 text-steel-grey hover:text-ink-soft before:-inset-[10px]"
-                  onClick={handleStartEdit}
-                  aria-label={t('builder.sectionHeader.renameSection')}
-                  title={t('builder.sectionHeader.renameSection')}
-                >
-                  <Pencil className="w-3 h-3" />
-                </Button>
+                <Hint label={t('builder.sectionHeader.renameSection')}>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    // Visible 24×24 next to the section title; the touch area is
+                    // extended to 44×44 via -inset-[10px] (house target, WCAG 2.5.5).
+                    className="text-steel hover:text-ink-soft before:-inset-[10px]"
+                    onClick={handleStartEdit}
+                    aria-label={t('builder.sectionHeader.renameSection')}
+                  >
+                    <PencilSimple aria-hidden="true" size={16} />
+                  </Button>
+                </Hint>
               )}
               {!section.isDefault && (
-                <span className="font-mono text-[10px] uppercase tracking-wider text-steel-grey bg-paper-tint px-1.5 py-0.5 border border-paper-tint">
+                <span className="font-mono text-xs uppercase tracking-wider text-steel bg-paper px-2 py-1 border border-paper">
                   {t('builder.sectionHeader.customTag')}
                 </span>
               )}
               {isHidden && (
-                <span className="font-mono text-[10px] uppercase tracking-wider text-orange-600 bg-white px-1.5 py-0.5 border border-orange-500">
+                <span className="font-mono text-xs uppercase tracking-wider text-warning-text bg-white px-2 py-1 border border-warning">
                   {t('builder.sectionHeader.hiddenFromPdfTag')}
                 </span>
               )}
@@ -160,87 +166,98 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
         </div>
 
         {/* Section Controls */}
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-3">
           {/* Visibility Toggle. The parent container already applies
-              opacity-60 when hidden (line 91), which carries the visual
-              "faded" cue for the hidden state. A conditional text color
-              here would be redundant — just use steel-grey. */}
+              opacity-60 when hidden, which carries the visual "faded" cue for
+              the hidden state. The name stays static; aria-pressed carries the
+              state, and the hint says what a press does now. */}
           {!isPersonalInfo && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-steel-grey"
-              onClick={onToggleVisibility}
-              aria-label={
-                section.isVisible
-                  ? t('builder.sectionHeader.hideSection')
-                  : t('builder.sectionHeader.showSection')
-              }
-              aria-pressed={!section.isVisible}
-              title={
+            <Hint
+              label={
                 section.isVisible
                   ? t('builder.sectionHeader.hideSection')
                   : t('builder.sectionHeader.showSection')
               }
             >
-              {section.isVisible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-            </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-steel"
+                onClick={onToggleVisibility}
+                aria-label={t('builder.sectionHeader.hideSection')}
+                aria-pressed={!section.isVisible}
+              >
+                {section.isVisible ? <Eye aria-hidden="true" /> : <EyeSlash aria-hidden="true" />}
+              </Button>
+            </Hint>
           )}
 
-          {/* Move Up */}
+          {/* Move Up. A disabled button gets no pointer events, so the hint
+              lives on a wrapping span. */}
           {!isPersonalInfo && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-steel-grey hover:text-ink-soft disabled:opacity-30"
-              onClick={onMoveUp}
-              disabled={isFirst}
-              aria-label={t('builder.sectionHeader.moveUp')}
-              title={t('builder.sectionHeader.moveUp')}
-            >
-              <ChevronUp className="w-4 h-4" />
-            </Button>
+            <Hint label={t('builder.sectionHeader.moveUp')}>
+              <span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-steel hover:text-ink-soft disabled:opacity-30"
+                  onClick={onMoveUp}
+                  disabled={isFirst}
+                  aria-label={t('builder.sectionHeader.moveUp')}
+                >
+                  <CaretUp aria-hidden="true" />
+                </Button>
+              </span>
+            </Hint>
           )}
 
           {/* Move Down */}
           {!isPersonalInfo && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-steel-grey hover:text-ink-soft disabled:opacity-30"
-              onClick={onMoveDown}
-              disabled={isLast}
-              aria-label={t('builder.sectionHeader.moveDown')}
-              title={t('builder.sectionHeader.moveDown')}
-            >
-              <ChevronDown className="w-4 h-4" />
-            </Button>
+            <Hint label={t('builder.sectionHeader.moveDown')}>
+              <span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-steel hover:text-ink-soft disabled:opacity-30"
+                  onClick={onMoveDown}
+                  disabled={isLast}
+                  aria-label={t('builder.sectionHeader.moveDown')}
+                >
+                  <CaretDown aria-hidden="true" />
+                </Button>
+              </span>
+            </Hint>
           )}
 
-          {/* Delete / Hide */}
-          {canDelete && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
-              onClick={handleDeleteClick}
-              aria-label={
-                section.isDefault
-                  ? section.isVisible
-                    ? t('builder.sectionHeader.hideSection')
-                    : t('builder.sectionHeader.showSection')
-                  : t('builder.sectionHeader.deleteSection')
-              }
-              title={
-                section.isDefault
-                  ? section.isVisible
-                    ? t('builder.sectionHeader.hideSection')
-                    : t('builder.sectionHeader.showSection')
-                  : t('builder.sectionHeader.deleteSection')
-              }
-            >
-              <Trash2 className="w-4 h-4" />
-            </Button>
+          {/* Duplicate (custom sections only) */}
+          {onDuplicate && (
+            <Hint label={t('builder.sectionHeader.duplicateSection')}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-steel hover:text-ink-soft"
+                onClick={onDuplicate}
+                aria-label={t('builder.sectionHeader.duplicateSection')}
+              >
+                <Copy aria-hidden="true" />
+              </Button>
+            </Hint>
+          )}
+
+          {/* Delete: custom sections only. Default sections are hidden, never deleted,
+              and the visibility toggle above is their one control for that. */}
+          {canDelete && !section.isDefault && (
+            <Hint label={t('builder.sectionHeader.deleteSection')}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-destructive hover:text-destructive hover:bg-destructive-tint"
+                onClick={() => setShowDeleteConfirm(true)}
+                aria-label={t('builder.sectionHeader.deleteSection')}
+              >
+                <Trash aria-hidden="true" />
+              </Button>
+            </Hint>
           )}
         </div>
       </div>

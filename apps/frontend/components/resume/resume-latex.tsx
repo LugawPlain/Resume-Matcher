@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mail, Phone, Globe, Linkedin, Github, ExternalLink } from 'lucide-react';
+import { Mail, Phone, Globe, Linkedin, Github } from 'lucide-react';
 import type {
   ResumeData,
   SectionMeta,
@@ -7,12 +7,21 @@ import type {
 } from '@/components/dashboard/resume-component';
 import { getSortedSections } from '@/lib/utils/section-helpers';
 import { formatDateRange } from '@/lib/utils';
+import { labeledSkillRows } from '@/lib/utils/skill-groups';
 import { DescriptionList } from './description-list';
+import { EarlierExperience, splitCondensed } from './earlier-experience';
+import { RESUME_SECTION, RESUME_SECTION_TITLE, resumeItem } from './page-break-attrs';
+import { ProjectLink } from './project-link';
 import baseStyles from './styles/_base.module.css';
 import styles from './styles/latex.module.css';
+import { customSectionHasContent } from './dynamic-resume-section';
+import { ResumePhoto, photoHeaderClass } from './resume-photo';
 
 interface ResumeLatexProps {
+  earlierExperienceLabel?: string;
   data: ResumeData;
+  /** A photo CV's photo (a data URL); null or absent for none. */
+  photo?: string | null;
   showContactIcons?: boolean;
   additionalSectionLabels?: Partial<AdditionalSectionLabels>;
 }
@@ -31,8 +40,10 @@ interface ResumeLatexProps {
  */
 export const ResumeLatex: React.FC<ResumeLatexProps> = ({
   data,
+  photo,
   showContactIcons = false,
   additionalSectionLabels,
+  earlierExperienceLabel,
 }) => {
   const { personalInfo, summary, workExperience, education, personalProjects, additional } = data;
 
@@ -131,8 +142,10 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
       case 'summary':
         if (!summary) return null;
         return (
-          <div key={section.id} className={baseStyles['resume-section']}>
-            <h3 className={styles.sectionTitle}>{section.displayName}</h3>
+          <div key={section.id} {...RESUME_SECTION} className={baseStyles['resume-section']}>
+            <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+              {section.displayName}
+            </h3>
             <p className={`text-justify ${baseStyles['resume-text']}`}>{summary}</p>
           </div>
         );
@@ -140,15 +153,27 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
       case 'workExperience':
         if (!workExperience || workExperience.length === 0) return null;
         return (
-          <div key={section.id} className={baseStyles['resume-section']}>
-            <h3 className={styles.sectionTitle}>{section.displayName}</h3>
+          <div key={section.id} {...RESUME_SECTION} className={baseStyles['resume-section']}>
+            <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+              {section.displayName}
+            </h3>
             <div className={baseStyles['resume-items']}>
-              {workExperience.map((exp) => (
-                <div key={exp.id} className={baseStyles['resume-item']}>
+              {splitCondensed(workExperience).full.map((exp) => (
+                <div
+                  key={exp.id}
+                  {...resumeItem(exp.description)}
+                  className={baseStyles['resume-item']}
+                >
                   {renderEntryHeader(exp.company, exp.years, exp.title, exp.location)}
                   {renderBullets(exp.description, exp.descriptionStyles)}
                 </div>
               ))}
+              {splitCondensed(workExperience).condensed.length > 0 && (
+                <EarlierExperience
+                  items={splitCondensed(workExperience).condensed}
+                  label={earlierExperienceLabel}
+                />
+              )}
             </div>
           </div>
         );
@@ -156,11 +181,17 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
       case 'personalProjects':
         if (!personalProjects || personalProjects.length === 0) return null;
         return (
-          <div key={section.id} className={baseStyles['resume-section']}>
-            <h3 className={styles.sectionTitle}>{section.displayName}</h3>
+          <div key={section.id} {...RESUME_SECTION} className={baseStyles['resume-section']}>
+            <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+              {section.displayName}
+            </h3>
             <div className={baseStyles['resume-items']}>
               {personalProjects.map((project) => (
-                <div key={project.id} className={baseStyles['resume-item']}>
+                <div
+                  key={project.id}
+                  {...resumeItem(project.description)}
+                  className={baseStyles['resume-item']}
+                >
                   <div
                     className={`flex justify-between items-baseline ${baseStyles['resume-row-tight']}`}
                   >
@@ -168,42 +199,8 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
                       <span className={styles.entryPrimary}>{project.name}</span>
                       {(project.github || project.website) && (
                         <span className="flex gap-1.5">
-                          {project.github && (
-                            <a
-                              href={
-                                project.github.startsWith('http')
-                                  ? project.github
-                                  : `https://${project.github}`
-                              }
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={baseStyles['resume-link-pill']}
-                            >
-                              <Github size={10} />
-                              {project.github
-                                .replace(/^https?:\/\//, '')
-                                .replace(/^www\./, '')
-                                .replace(/\/$/, '')}
-                            </a>
-                          )}
-                          {project.website && (
-                            <a
-                              href={
-                                project.website.startsWith('http')
-                                  ? project.website
-                                  : `https://${project.website}`
-                              }
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={baseStyles['resume-link-pill']}
-                            >
-                              <ExternalLink size={10} />
-                              {project.website
-                                .replace(/^https?:\/\//, '')
-                                .replace(/^www\./, '')
-                                .replace(/\/$/, '')}
-                            </a>
-                          )}
+                          {project.github && <ProjectLink kind="github" url={project.github} />}
+                          {project.website && <ProjectLink kind="website" url={project.website} />}
                         </span>
                       )}
                     </div>
@@ -228,11 +225,13 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
       case 'education':
         if (!education || education.length === 0) return null;
         return (
-          <div key={section.id} className={baseStyles['resume-section']}>
-            <h3 className={styles.sectionTitle}>{section.displayName}</h3>
+          <div key={section.id} {...RESUME_SECTION} className={baseStyles['resume-section']}>
+            <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+              {section.displayName}
+            </h3>
             <div className={baseStyles['resume-items']}>
               {education.map((edu) => (
-                <div key={edu.id} className={baseStyles['resume-item']}>
+                <div key={edu.id} {...resumeItem()} className={baseStyles['resume-item']}>
                   {renderEntryHeader(edu.institution, edu.years, edu.degree)}
                   {edu.description && (
                     <p className={baseStyles['resume-text-sm']}>{edu.description}</p>
@@ -272,7 +271,9 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
   return (
     <div className={styles.container}>
       {personalInfo && (
-        <header className={`text-center ${baseStyles['resume-header']}`}>
+        <header
+          className={`text-center ${baseStyles['resume-header']}${photoHeaderClass(photo, true)}`}
+        >
           {personalInfo.name && <h1 className={`${styles.name} mb-1`}>{personalInfo.name}</h1>}
           {personalInfo.title && (
             <div className={`${styles.tagline} mb-1`}>{personalInfo.title}</div>
@@ -292,6 +293,7 @@ export const ResumeLatex: React.FC<ResumeLatexProps> = ({
               ))}
             </div>
           )}
+          <ResumePhoto src={photo} />
         </header>
       )}
 
@@ -327,9 +329,10 @@ const AdditionalSection: React.FC<{
     certifications: labels?.certifications ?? 'Certifications:',
     awards: labels?.awards ?? 'Awards:',
   };
+  const skillRows = labeledSkillRows(technicalSkills, mergedLabels.technicalSkills);
 
   const hasContent =
-    technicalSkills.length > 0 ||
+    skillRows.length > 0 ||
     languages.length > 0 ||
     certificationsTraining.length > 0 ||
     awards.length > 0;
@@ -338,16 +341,20 @@ const AdditionalSection: React.FC<{
 
   const line = (label: string, items: string[]) =>
     items.length > 0 ? (
-      <div>
+      <div {...resumeItem()}>
         <span className="font-bold">{label}</span> {items.join(', ')}
       </div>
     ) : null;
 
   return (
-    <div className={baseStyles['resume-section']}>
-      <h3 className={styles.sectionTitle}>{displayName}</h3>
+    <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+      <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+        {displayName}
+      </h3>
       <div className={`${baseStyles['resume-stack']} ${baseStyles['resume-text-sm']}`}>
-        {line(mergedLabels.technicalSkills, technicalSkills)}
+        {skillRows.map((row, index) => (
+          <React.Fragment key={index}>{line(row.label, row.items)}</React.Fragment>
+        ))}
         {line(mergedLabels.languages, languages)}
         {line(mergedLabels.certifications, certificationsTraining)}
         {line(mergedLabels.awards, awards)}
@@ -367,31 +374,24 @@ const DynamicResumeSectionLatex: React.FC<{
   const customSection = resumeData.customSections?.[sectionMeta.key];
   if (!customSection) return null;
 
-  const hasContent = (() => {
-    switch (sectionMeta.sectionType) {
-      case 'text':
-        return Boolean(customSection.text?.trim());
-      case 'itemList':
-        return Boolean(customSection.items?.length);
-      case 'stringList':
-        return Boolean(customSection.strings?.length);
-      default:
-        return false;
-    }
-  })();
-
-  if (!hasContent) return null;
+  if (!customSectionHasContent(sectionMeta.sectionType, customSection)) return null;
 
   return (
-    <div className={baseStyles['resume-section']}>
-      <h3 className={styles.sectionTitle}>{sectionMeta.displayName}</h3>
+    <div {...RESUME_SECTION} className={baseStyles['resume-section']}>
+      <h3 {...RESUME_SECTION_TITLE} className={styles.sectionTitle}>
+        {sectionMeta.displayName}
+      </h3>
       {sectionMeta.sectionType === 'text' && customSection.text?.trim() && (
         <p className={`text-justify ${baseStyles['resume-text']}`}>{customSection.text}</p>
       )}
       {sectionMeta.sectionType === 'itemList' && customSection.items?.length ? (
         <div className={baseStyles['resume-items']}>
           {customSection.items.map((item) => (
-            <div key={item.id} className={baseStyles['resume-item']}>
+            <div
+              key={item.id}
+              {...resumeItem(item.description)}
+              className={baseStyles['resume-item']}
+            >
               <div
                 className={`flex justify-between items-baseline ${baseStyles['resume-row-tight']}`}
               >

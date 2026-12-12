@@ -1,42 +1,19 @@
 'use client';
 
-import React from 'react';
-import dynamic from 'next/dynamic';
+import React, { useId } from 'react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { ToggleSwitch } from '@/components/ui/toggle-switch';
 import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty-state';
 
-// Lazy-load TipTap-based editor — keeps it out of the initial bundle.
-// Loads only when an experience entry is actually being edited.
-const RichTextEditor = dynamic(
-  () => import('@/components/ui/rich-text-editor').then((m) => m.RichTextEditor),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="min-h-[100px] border border-black bg-transparent" aria-busy="true" />
-    ),
-  }
-);
 import { Experience } from '@/components/dashboard/resume-component';
-import { AlignLeft, List, Plus, Trash2 } from 'lucide-react';
+import { Plus } from '@/components/ui/icons/plus';
 import { useTranslations } from '@/lib/i18n';
-import { alignDescriptionStyles, toggleDescriptionStyle } from '@/lib/utils/description-styles';
-import {
-  DndContext,
-  closestCenter,
-  PointerSensor,
-  KeyboardSensor,
-  useSensor,
-  useSensors,
-  DragEndEvent,
-} from '@dnd-kit/core';
-import {
-  arrayMove,
-  SortableContext,
-  sortableKeyboardCoordinates,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
-import { DraggableListItem } from '../draggable-list-item';
+import { SortableItemList } from '../sortable-item-list';
+import { EntryCard, entrySummary } from './entry-card';
+import { DescriptionPointsEditor, type DescriptionPatch } from './description-points-editor';
+import { duplicateById } from '@/lib/utils/reorder-items';
 
 interface ExperienceFormProps {
   data: Experience[];
@@ -45,30 +22,7 @@ interface ExperienceFormProps {
 
 export const ExperienceForm: React.FC<ExperienceFormProps> = ({ data, onChange }) => {
   const { t } = useTranslations();
-
-  // Configure drag-and-drop sensors
-  const sensors = useSensors(
-    useSensor(PointerSensor),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    })
-  );
-
-  // Handler for drag end event
-  const handleDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
-
-    if (!over || active.id === over.id) return;
-
-    const oldIndex = data.findIndex((item) => item.id === active.id);
-    const newIndex = data.findIndex((item) => item.id === over.id);
-
-    if (oldIndex === -1 || newIndex === -1) return;
-
-    // Reorder the array using arrayMove from @dnd-kit
-    const reordered = arrayMove(data, oldIndex, newIndex);
-    onChange(reordered);
-  };
+  const fieldId = useId();
 
   const handleAdd = () => {
     const newId = Math.max(...data.map((d) => d.id), 0) + 1;
@@ -101,225 +55,116 @@ export const ExperienceForm: React.FC<ExperienceFormProps> = ({ data, onChange }
     );
   };
 
-  const handleDescriptionChange = (id: number, index: number, value: string) => {
-    onChange(
-      data.map((item) => {
-        if (item.id === id) {
-          const newDesc = [...(item.description || [])];
-          newDesc[index] = value;
-          return { ...item, description: newDesc };
-        }
-        return item;
-      })
-    );
+  const handleCondensedChange = (id: number, condensed: boolean) => {
+    onChange(data.map((item) => (item.id === id ? { ...item, condensed } : item)));
   };
 
-  const handleAddDescription = (id: number) => {
-    onChange(
-      data.map((item) => {
-        if (item.id === id) {
-          return {
-            ...item,
-            description: [...(item.description || []), ''],
-            descriptionStyles: [...(item.descriptionStyles || []), 'bullet'],
-          };
-        }
-        return item;
-      })
-    );
-  };
-
-  const handleToggleDescriptionStyle = (id: number, index: number) => {
-    onChange(
-      data.map((item) => {
-        if (item.id === id) {
-          return {
-            ...item,
-            descriptionStyles: toggleDescriptionStyle(
-              item.description,
-              item.descriptionStyles,
-              index
-            ),
-          };
-        }
-        return item;
-      })
-    );
-  };
-
-  const handleRemoveDescription = (id: number, index: number) => {
-    onChange(
-      data.map((item) => {
-        if (item.id === id) {
-          const newDesc = [...(item.description || [])];
-          newDesc.splice(index, 1);
-          const newStyles = alignDescriptionStyles(item.description, item.descriptionStyles);
-          newStyles.splice(index, 1);
-          return { ...item, description: newDesc, descriptionStyles: newStyles };
-        }
-        return item;
-      })
-    );
+  const handleDescriptionPatch = (id: number, patch: DescriptionPatch) => {
+    onChange(data.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-end">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={handleAdd}
-          className="rounded-none border-black hover:bg-black hover:text-white transition-colors"
-        >
-          <Plus className="w-4 h-4 mr-2" /> {t('builder.forms.experience.addJob')}
-        </Button>
-      </div>
-
       {data.length === 0 ? (
-        <div className="text-center py-12 bg-paper-tint border border-dashed border-black">
-          <p className="font-mono text-sm text-steel-grey mb-4">
-            {t('builder.genericItemForm.noEntries', { label: t('resume.sections.experience') })}
-          </p>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleAdd}
-            className="rounded-none border-black"
-          >
-            <Plus className="w-4 h-4 mr-2" /> {t('builder.forms.experience.addFirstJob')}
-          </Button>
-        </div>
+        <EmptyState
+          variant="framed"
+          title={t('builder.genericItemForm.noEntries', { label: t('resume.sections.experience') })}
+          action={
+            <Button variant="outline" size="sm" onClick={handleAdd}>
+              <Plus aria-hidden="true" />
+              {t('builder.forms.experience.addFirstJob')}
+            </Button>
+          }
+        />
       ) : (
-        <DndContext
+        <SortableItemList
           id="experience-items"
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleDragEnd}
+          items={data}
+          onReorder={onChange}
+          animateItems
+          handleInside
+          className="space-y-4"
         >
-          <SortableContext
-            items={data.map((item) => item.id)}
-            strategy={verticalListSortingStrategy}
-          >
-            <div className="space-y-8">
-              {data.map((item) => (
-                <DraggableListItem key={item.id} id={item.id}>
-                  <div className="p-6 border border-black bg-paper-tint relative group">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity text-destructive hover:text-destructive hover:bg-destructive/10"
-                      onClick={() => handleRemove(item.id)}
-                      aria-label={t('a11y.removeItem')}
-                      title={t('a11y.removeItem')}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
+          {(item, _index, handle) => (
+            <EntryCard
+              title={item.title || ''}
+              summary={entrySummary(item.company, item.years)}
+              handle={handle}
+              onDuplicate={() => onChange(duplicateById(data, item.id))}
+              onRemove={() => handleRemove(item.id)}
+            >
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor={`${fieldId}-${item.id}-title`}>
+                    {t('builder.forms.experience.fields.jobTitle')}
+                  </Label>
+                  <Input
+                    id={`${fieldId}-${item.id}-title`}
+                    value={item.title || ''}
+                    onChange={(e) => handleChange(item.id, 'title', e.target.value)}
+                    placeholder={t('builder.forms.experience.placeholders.jobTitle')}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${fieldId}-${item.id}-company`}>
+                    {t('builder.forms.experience.fields.company')}
+                  </Label>
+                  <Input
+                    id={`${fieldId}-${item.id}-company`}
+                    value={item.company || ''}
+                    onChange={(e) => handleChange(item.id, 'company', e.target.value)}
+                    placeholder={t('builder.forms.experience.placeholders.company')}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${fieldId}-${item.id}-location`}>
+                    {t('builder.genericItemForm.fields.location')}
+                  </Label>
+                  <Input
+                    id={`${fieldId}-${item.id}-location`}
+                    value={item.location || ''}
+                    onChange={(e) => handleChange(item.id, 'location', e.target.value)}
+                    placeholder={t('builder.forms.experience.placeholders.location')}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${fieldId}-${item.id}-years`}>
+                    {t('builder.genericItemForm.fields.years')}
+                  </Label>
+                  <Input
+                    id={`${fieldId}-${item.id}-years`}
+                    value={item.years || ''}
+                    onChange={(e) => handleChange(item.id, 'years', e.target.value)}
+                    placeholder={t('builder.forms.experience.placeholders.years')}
+                  />
+                </div>
+              </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4 pr-8">
-                      <div className="space-y-2">
-                        <Label className="font-mono text-xs uppercase tracking-wider text-steel-grey">
-                          {t('builder.forms.experience.fields.jobTitle')}
-                        </Label>
-                        <Input
-                          value={item.title || ''}
-                          onChange={(e) => handleChange(item.id, 'title', e.target.value)}
-                          placeholder={t('builder.forms.experience.placeholders.jobTitle')}
-                          className="rounded-none border-black bg-white"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="font-mono text-xs uppercase tracking-wider text-steel-grey">
-                          {t('builder.forms.experience.fields.company')}
-                        </Label>
-                        <Input
-                          value={item.company || ''}
-                          onChange={(e) => handleChange(item.id, 'company', e.target.value)}
-                          placeholder={t('builder.forms.experience.placeholders.company')}
-                          className="rounded-none border-black bg-white"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="font-mono text-xs uppercase tracking-wider text-steel-grey">
-                          {t('builder.genericItemForm.fields.location')}
-                        </Label>
-                        <Input
-                          value={item.location || ''}
-                          onChange={(e) => handleChange(item.id, 'location', e.target.value)}
-                          placeholder={t('builder.forms.experience.placeholders.location')}
-                          className="rounded-none border-black bg-white"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="font-mono text-xs uppercase tracking-wider text-steel-grey">
-                          {t('builder.genericItemForm.fields.years')}
-                        </Label>
-                        <Input
-                          value={item.years || ''}
-                          onChange={(e) => handleChange(item.id, 'years', e.target.value)}
-                          placeholder={t('builder.forms.experience.placeholders.years')}
-                          className="rounded-none border-black bg-white"
-                        />
-                      </div>
-                    </div>
+              <ToggleSwitch
+                variant="inline"
+                checked={Boolean(item.condensed)}
+                onCheckedChange={(checked) => handleCondensedChange(item.id, checked)}
+                label={t('builder.forms.experience.condense.label')}
+                description={t('builder.forms.experience.condense.description')}
+              />
 
-                    <div className="space-y-3">
-                      <div className="flex justify-between items-center">
-                        <Label className="font-mono text-xs uppercase tracking-wider text-steel-grey">
-                          {t('builder.genericItemForm.fields.descriptionPoints')}
-                        </Label>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleAddDescription(item.id)}
-                          className="h-6 text-xs text-blue-700 hover:text-blue-800 hover:bg-blue-50"
-                        >
-                          <Plus className="w-3 h-3 mr-1" />{' '}
-                          {t('builder.genericItemForm.actions.addPoint')}
-                        </Button>
-                      </div>
-                      {item.description?.map((desc, idx) => (
-                        <div key={idx} className="flex gap-2">
-                          <div className="flex-1">
-                            <RichTextEditor
-                              value={desc}
-                              onChange={(html) => handleDescriptionChange(item.id, idx, html)}
-                              placeholder={t('builder.forms.experience.placeholders.description')}
-                              minHeight="60px"
-                            />
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => handleToggleDescriptionStyle(item.id, idx)}
-                            className="h-[60px] w-8 text-muted-foreground hover:text-primary self-end"
-                            aria-label={t('builder.genericItemForm.actions.togglePointStyle')}
-                            title={t('builder.genericItemForm.actions.togglePointStyle')}
-                          >
-                            {item.descriptionStyles?.[idx] === 'plain' ? (
-                              <AlignLeft className="w-3 h-3" />
-                            ) : (
-                              <List className="w-3 h-3" />
-                            )}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => handleRemoveDescription(item.id, idx)}
-                            className="h-[60px] w-8 text-muted-foreground hover:text-destructive self-end"
-                            aria-label={t('a11y.removeDescription')}
-                            title={t('a11y.removeDescription')}
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </DraggableListItem>
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
+              <DescriptionPointsEditor
+                id={`experience-${item.id}-points`}
+                description={item.description}
+                descriptionStyles={item.descriptionStyles}
+                placeholder={t('builder.forms.experience.placeholders.description')}
+                onChange={(patch) => handleDescriptionPatch(item.id, patch)}
+              />
+            </EntryCard>
+          )}
+        </SortableItemList>
+      )}
+
+      {data.length > 0 && (
+        <Button variant="outline" size="sm" className="w-full" onClick={handleAdd}>
+          <Plus aria-hidden="true" />
+          {t('builder.forms.experience.addJob')}
+        </Button>
       )}
     </div>
   );

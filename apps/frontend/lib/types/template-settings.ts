@@ -12,11 +12,62 @@ export type TemplateType =
   | 'modern-two-column'
   | 'latex'
   | 'clean'
-  | 'vivid';
+  | 'vivid'
+  | 'vivid-single'
+  | 'modern-deedy'
+  | 'deedy';
+
+const TWO_COLUMN_TEMPLATES: ReadonlySet<TemplateType> = new Set([
+  'swiss-two-column',
+  'modern-two-column',
+  'vivid',
+  'deedy',
+]);
+
+/** Two-column layouts can be read out of order by ATS parsers. */
+export function isTwoColumnTemplate(template: TemplateType): boolean {
+  return TWO_COLUMN_TEMPLATES.has(template);
+}
 
 export type PageSize = 'A4' | 'LETTER';
 
 export type AccentColor = 'blue' | 'green' | 'orange' | 'red';
+
+/**
+ * How a project's GitHub and website links print: `chip` a small boxed button
+ * with an icon, `url` the bare address as a plain link, `text` a word linked
+ * underneath ("GitHub", or the site's host name).
+ */
+export type LinkStyle = 'chip' | 'url' | 'text';
+export const LINK_STYLES: readonly LinkStyle[] = ['chip', 'url', 'text'];
+
+/** How a list row prints: boxed pills, or one line of comma-separated text. */
+export type ListStyle = 'pills' | 'comma';
+export const LIST_STYLES: readonly ListStyle[] = ['pills', 'comma'];
+
+export type ListRow = 'skills' | 'languages' | 'certifications' | 'awards';
+export const LIST_ROWS: readonly ListRow[] = ['skills', 'languages', 'certifications', 'awards'];
+export type ListStyleSettings = Record<ListRow, ListStyle>;
+
+/** Templates whose project links the link style changes. */
+export const LINK_STYLE_TEMPLATES: ReadonlySet<TemplateType> = new Set([
+  'swiss-single',
+  'swiss-two-column',
+  'modern',
+  'modern-two-column',
+  'latex',
+  'clean',
+  'vivid',
+  'vivid-single',
+]);
+
+/** The rows each template draws as pills, so the pill-or-comma choice changes them. */
+export const LIST_STYLE_ROWS: Partial<Record<TemplateType, readonly ListRow[]>> = {
+  'swiss-single': LIST_ROWS,
+  modern: LIST_ROWS,
+  'swiss-two-column': ['skills'],
+  'modern-two-column': ['skills'],
+};
 
 export type SpacingLevel = 1 | 2 | 3 | 4 | 5;
 
@@ -52,6 +103,11 @@ export interface TemplateSettings {
   compactMode: boolean; // Apply tighter spacing across the board
   showContactIcons: boolean; // Show icons next to contact info
   accentColor: AccentColor; // Accent color for Modern template
+  linkStyle: LinkStyle; // How project links print
+  listStyle: ListStyleSettings; // Pills or commas, per list row
+  // On saved settings: which builder session saved them, and its save number.
+  session?: string | null;
+  revision?: number;
 }
 
 /**
@@ -66,6 +122,8 @@ export const DEFAULT_TEMPLATE_SETTINGS: TemplateSettings = {
   compactMode: false,
   showContactIcons: false,
   accentColor: 'blue',
+  linkStyle: 'chip',
+  listStyle: { skills: 'pills', languages: 'pills', certifications: 'pills', awards: 'pills' },
 };
 
 /**
@@ -155,19 +213,18 @@ const cjkVars = (locale?: string): string => {
   return stack.map((v) => `var(${v})`).join(', ');
 };
 
-// Header font family mapping. Exported as functions of the locale; the eager
-// maps below preserve the previous default-ordering API for existing callers.
+// Header font family mapping, as a function of the locale.
+// Each stack starts with a face the app ships (loaded by components/dashboard/
+// resume-component.tsx), so the preview and the PDF renderer use the same font file
+// whatever fonts their machines have.
 export const buildHeaderFontMap = (locale?: string): Record<HeaderFontFamily, string> => ({
-  serif: `ui-serif, Georgia, Cambria, "Times New Roman", ${cjkVars(locale)}, Times, serif`,
-  'sans-serif': `ui-sans-serif, system-ui, ${cjkVars(locale)}, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"`,
-  mono: `ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, ${cjkVars(locale)}, monospace`,
+  serif: `"Noto Serif", ui-serif, Georgia, Cambria, "Times New Roman", ${cjkVars(locale)}, Times, serif`,
+  'sans-serif': `"Noto Sans", ui-sans-serif, system-ui, ${cjkVars(locale)}, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"`,
+  mono: `"Noto Sans Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, ${cjkVars(locale)}, monospace`,
 });
 
 export const buildBodyFontMap = (locale?: string): Record<BodyFontFamily, string> =>
   buildHeaderFontMap(locale);
-
-export const HEADER_FONT_MAP: Record<HeaderFontFamily, string> = buildHeaderFontMap();
-export const BODY_FONT_MAP: Record<BodyFontFamily, string> = buildBodyFontMap();
 
 /**
  * Accent color mapping for Modern template
@@ -207,6 +264,13 @@ export function settingsToCssVars(
   // Get accent colors for Modern template
   const accentColors = ACCENT_COLOR_MAP[s.accentColor];
 
+  // Modern Deedy's signature face is Lato: its "sans-serif" choice resolves to the
+  // self-hosted --font-lato (app/layout.tsx), with the regular sans stack as fallback.
+  const withTemplateFace = (map: Record<HeaderFontFamily, string>) =>
+    s.template === 'modern-deedy'
+      ? { ...map, 'sans-serif': `var(--font-lato), ${map['sans-serif']}` }
+      : map;
+
   return {
     '--section-gap': s.compactMode
       ? `calc(${SECTION_SPACING_MAP[s.spacing.section]} * ${compact})`
@@ -221,8 +285,8 @@ export function settingsToCssVars(
     '--font-size-base': FONT_SIZE_MAP[s.fontSize.base],
     '--header-scale': HEADER_SCALE_MAP[s.fontSize.headerScale],
     '--section-header-scale': SECTION_HEADER_SCALE_MAP[s.fontSize.headerScale],
-    '--header-font': buildHeaderFontMap(locale)[s.fontSize.headerFont],
-    '--body-font': buildBodyFontMap(locale)[s.fontSize.bodyFont],
+    '--header-font': withTemplateFace(buildHeaderFontMap(locale))[s.fontSize.headerFont],
+    '--body-font': withTemplateFace(buildBodyFontMap(locale))[s.fontSize.bodyFont],
     '--margin-top': `${marginTop}mm`,
     '--margin-bottom': `${marginBottom}mm`,
     '--margin-left': `${marginLeft}mm`,
@@ -278,6 +342,22 @@ export const TEMPLATE_OPTIONS: TemplateInfo[] = [
     name: 'Vivid',
     description: 'Colorful two-column layout with accent headers and arrow bullets',
   },
+  {
+    id: 'vivid-single',
+    name: 'Vivid Single Column',
+    description: 'Colorful single-column layout with accent headers and arrow bullets',
+  },
+  {
+    id: 'modern-deedy',
+    name: 'Modern Deedy',
+    description: 'Dense one-page layout in Lato with light grey uppercase section headings',
+  },
+  {
+    id: 'deedy',
+    name: 'Deedy',
+    description:
+      'Two-column layout with a hairline name, a narrow left column and light gray headings',
+  },
 ];
 
 /**
@@ -293,6 +373,7 @@ export const TEMPLATE_FONT_PRESETS: Partial<
 > = {
   latex: { headerFont: 'serif', bodyFont: 'serif' },
   clean: { headerFont: 'sans-serif', bodyFont: 'sans-serif' },
+  'modern-deedy': { headerFont: 'sans-serif', bodyFont: 'sans-serif' },
 };
 
 /**

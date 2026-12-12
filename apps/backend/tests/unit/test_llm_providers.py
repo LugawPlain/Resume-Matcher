@@ -41,12 +41,17 @@ class TestGetModelName:
         assert get_model_name(_cfg("ollama", "llama3")) == "ollama_chat/llama3"
 
     def test_ollama_does_not_double_prefix(self):
-        assert get_model_name(_cfg("ollama", "ollama_chat/llama3")) == "ollama_chat/llama3"
+        assert (
+            get_model_name(_cfg("ollama", "ollama_chat/llama3")) == "ollama_chat/llama3"
+        )
         assert get_model_name(_cfg("ollama", "ollama/llama3")) == "ollama/llama3"
 
     def test_openai_compatible_uses_openai_prefix(self):
         # llama.cpp / vLLM / LM Studio served via the OpenAI client.
-        assert get_model_name(_cfg("openai_compatible", "llama-3.1-8b")) == "openai/llama-3.1-8b"
+        assert (
+            get_model_name(_cfg("openai_compatible", "llama-3.1-8b"))
+            == "openai/llama-3.1-8b"
+        )
 
     def test_openrouter_nested_prefix(self):
         assert (
@@ -60,21 +65,85 @@ class TestGetModelName:
             == "openrouter/anthropic/claude-3.5-sonnet"
         )
 
+    @pytest.mark.parametrize("model", ["openrouter/auto", "openrouter/free:nitro"])
+    def test_openrouter_own_models_keep_their_publisher(self, model: str):
+        """OpenRouter publishes models too. LiteLLM takes the first
+        "openrouter/" as its provider prefix and sends the rest, so the id
+        needs the prefix in front of it like any other publisher's."""
+        assert get_model_name(_cfg("openrouter", model)) == f"openrouter/{model}"
+
     def test_anthropic_prefix(self):
-        assert get_model_name(_cfg("anthropic", "claude-3-opus")) == "anthropic/claude-3-opus"
+        assert (
+            get_model_name(_cfg("anthropic", "claude-3-opus"))
+            == "anthropic/claude-3-opus"
+        )
 
     def test_gemini_prefix(self):
-        assert get_model_name(_cfg("gemini", "gemini-1.5-pro")) == "gemini/gemini-1.5-pro"
+        assert (
+            get_model_name(_cfg("gemini", "gemini-1.5-pro")) == "gemini/gemini-1.5-pro"
+        )
 
     def test_deepseek_prefix(self):
-        assert get_model_name(_cfg("deepseek", "deepseek-chat")) == "deepseek/deepseek-chat"
+        assert (
+            get_model_name(_cfg("deepseek", "deepseek-chat"))
+            == "deepseek/deepseek-chat"
+        )
 
     def test_groq_prefix(self):
         assert get_model_name(_cfg("groq", "llama-3.1-70b")) == "groq/llama-3.1-70b"
 
+    def test_groq_keeps_publisher_namespaced_models_on_groq(self):
+        # "openai/" is a known prefix; without the groq branch this went to OpenAI.
+        assert (
+            get_model_name(_cfg("groq", "openai/gpt-oss-120b"))
+            == "groq/openai/gpt-oss-120b"
+        )
+        assert (
+            get_model_name(_cfg("groq", "groq/openai/gpt-oss-120b"))
+            == "groq/openai/gpt-oss-120b"
+        )
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "llama3.2",
+            "opus-next",
+            "claude-haiku-4.5:cloud",
+            # Ollama ids carry a namespace. One that matches a LiteLLM provider
+            # prefix was sent to that vendor's API instead of the Ollama server.
+            "anthropic/claude-haiku-4.5",
+            "openai/gpt-oss:20b",
+            "deepseek/deepseek-r1:8b",
+            "gemini/gemma3",
+            "groq/compound",
+            "openrouter/auto",
+            "azure/phi-4",
+            "hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M",
+        ],
+    )
+    def test_ollama_sends_any_model_id_to_the_ollama_server(self, model: str):
+        assert get_model_name(_cfg("ollama", model)) == f"ollama_chat/{model}"
+
+    @pytest.mark.parametrize("model", ["ollama/llama3.2", "ollama_chat/llama3.2"])
+    def test_ollama_keeps_a_saved_ollama_prefix(self, model: str):
+        assert get_model_name(_cfg("ollama", model)) == model
+
+    @pytest.mark.parametrize("model", ["gpt-next", "opus-next", "o9", "chatgpt-6"])
+    def test_openai_routes_a_model_litellm_does_not_list(self, model: str):
+        """LiteLLM places a bare name only from its own model list. A model
+        released after it, or named off the pattern, had no route at all."""
+        assert get_model_name(_cfg("openai", model)) == f"openai/{model}"
+
+    @pytest.mark.parametrize("model", ["gpt-4", "gpt-5.5", "gpt-6-luna"])
+    def test_openai_keeps_a_listed_model_bare(self, model: str):
+        assert get_model_name(_cfg("openai", model)) == model
+
     def test_existing_known_prefix_is_preserved(self):
         # Model already carries a known prefix → don't add the provider's.
-        assert get_model_name(_cfg("anthropic", "anthropic/claude-3-opus")) == "anthropic/claude-3-opus"
+        assert (
+            get_model_name(_cfg("anthropic", "anthropic/claude-3-opus"))
+            == "anthropic/claude-3-opus"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -91,24 +160,48 @@ class TestNormalizeApiBase:
     def test_openai_preserves_v1_as_is(self):
         # #751: the OpenAI client resolves /v1 correctly; local llama.cpp etc.
         # MUST keep the /v1 the user pasted, otherwise requests 404.
-        assert _normalize_api_base("openai", "http://localhost:8080/v1") == "http://localhost:8080/v1"
+        assert (
+            _normalize_api_base("openai", "http://localhost:8080/v1")
+            == "http://localhost:8080/v1"
+        )
         assert (
             _normalize_api_base("openai_compatible", "http://localhost:8080/v1")
             == "http://localhost:8080/v1"
         )
 
     def test_openai_strips_only_trailing_slash(self):
-        assert _normalize_api_base("openai_compatible", "http://localhost:8080/v1/") == "http://localhost:8080/v1"
+        assert (
+            _normalize_api_base("openai_compatible", "http://localhost:8080/v1/")
+            == "http://localhost:8080/v1"
+        )
 
     def test_anthropic_strips_v1(self):
         # Anthropic handler appends /v1/messages → avoid /v1/v1/messages.
-        assert _normalize_api_base("anthropic", "https://api.anthropic.com/v1") == "https://api.anthropic.com"
+        assert (
+            _normalize_api_base("anthropic", "https://api.anthropic.com/v1")
+            == "https://api.anthropic.com"
+        )
 
-    def test_gemini_strips_v1(self):
-        assert _normalize_api_base("gemini", "https://host/v1") == "https://host"
+    @pytest.mark.parametrize("version", ["v1", "v1beta"])
+    def test_gemini_preserves_the_version(self, version: str) -> None:
+        # LiteLLM appends /models/<model>:generateContent, not the version.
+        assert (
+            _normalize_api_base("gemini", f"https://host/{version}")
+            == f"https://host/{version}"
+        )
 
-    def test_openrouter_strips_v1(self):
-        assert _normalize_api_base("openrouter", "https://openrouter.ai/api/v1") == "https://openrouter.ai/api"
+    def test_openrouter_preserves_v1(self) -> None:
+        # LiteLLM's OpenRouter handler appends /chat/completions, not /v1.
+        assert (
+            _normalize_api_base("openrouter", "https://openrouter.ai/api/v1")
+            == "https://openrouter.ai/api/v1"
+        )
+
+    def test_openrouter_strips_only_trailing_slash(self) -> None:
+        assert (
+            _normalize_api_base("openrouter", "https://openrouter.ai/api/v1/")
+            == "https://openrouter.ai/api/v1"
+        )
 
     @pytest.mark.parametrize(
         "pasted",
@@ -123,7 +216,10 @@ class TestNormalizeApiBase:
         assert _normalize_api_base("ollama", pasted) == "http://localhost:11434"
 
     def test_ollama_bare_host_unchanged(self):
-        assert _normalize_api_base("ollama", "http://localhost:11434") == "http://localhost:11434"
+        assert (
+            _normalize_api_base("ollama", "http://localhost:11434")
+            == "http://localhost:11434"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +277,10 @@ class TestEffectiveApiKey:
 
 class TestStripThinkingTags:
     def test_strips_closed_block(self):
-        assert _strip_thinking_tags("<think>weighing options</think>final answer") == "final answer"
+        assert (
+            _strip_thinking_tags("<think>weighing options</think>final answer")
+            == "final answer"
+        )
 
     def test_strips_multiline_block(self):
         content = "<think>\nline 1\nline 2\n</think>\nthe answer"

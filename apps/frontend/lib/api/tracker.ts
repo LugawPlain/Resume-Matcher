@@ -1,8 +1,14 @@
-import { apiFetch, apiPost, apiPatch, apiDelete } from './client';
+import { apiDelete, apiError, apiFetch, apiPatch, apiPost } from './client';
 
 // The seven stable Kanban columns (keys are decoupled from i18n labels).
 export type ApplicationStatus =
-  'saved' | 'applied' | 'no_response' | 'response' | 'interview' | 'accepted' | 'rejected';
+  | 'saved'
+  | 'applied'
+  | 'no_response'
+  | 'response'
+  | 'interview'
+  | 'accepted'
+  | 'rejected';
 
 export const APPLICATION_STATUS_ORDER: ApplicationStatus[] = [
   'saved',
@@ -64,38 +70,8 @@ export interface ApplicationActionResponse {
   affected: number;
 }
 
-// FastAPI returns `detail` as a string for HTTPException but as an array of
-// `{ msg, loc, ... }` objects for validation errors — coerce both to a string
-// so error messages never render as "[object Object]".
-function extractDetail(data: unknown): string | null {
-  if (!data || typeof data !== 'object') return null;
-  const detail = (data as { detail?: unknown }).detail;
-  if (typeof detail === 'string') return detail;
-  if (Array.isArray(detail)) {
-    const messages = detail
-      .map((d) =>
-        d && typeof d === 'object' && 'msg' in d ? String((d as { msg: unknown }).msg) : null
-      )
-      .filter((m): m is string => Boolean(m));
-    if (messages.length > 0) return messages.join('; ');
-  }
-  // A dict detail (e.g. HTTPException(detail={...})) — stringify so it reads as
-  // something rather than "[object Object]".
-  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
-    try {
-      return JSON.stringify(detail);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 async function asJson<T>(res: Response, fallback: string): Promise<T> {
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(extractDetail(data) || `${fallback} (status ${res.status}).`);
-  }
+  if (!res.ok) throw await apiError(res, `${fallback} (status ${res.status}).`);
   return res.json() as Promise<T>;
 }
 
@@ -124,6 +100,13 @@ export async function updateApplication(
 ): Promise<Application> {
   const res = await apiPatch(`/applications/${id}`, payload);
   return asJson<Application>(res, 'Failed to update application');
+}
+
+// Draft a follow-up email from the card's job, resume and applied date (not saved).
+export async function draftFollowUp(id: string): Promise<string> {
+  const res = await apiPost(`/applications/${id}/follow-up`, {});
+  const data = await asJson<{ content: string }>(res, 'Failed to draft a follow-up email');
+  return data.content;
 }
 
 // Move many cards to one column.

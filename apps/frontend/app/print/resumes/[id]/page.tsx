@@ -8,11 +8,17 @@ import {
   type BodyFontFamily,
   type AccentColor,
   DEFAULT_TEMPLATE_SETTINGS,
+  LINK_STYLES,
+  LIST_STYLES,
+  type LinkStyle,
+  type ListRow,
+  type ListStyle,
 } from '@/lib/types/template-settings';
 import { API_BASE } from '@/lib/api/client';
 import { translate } from '@/lib/i18n/server';
 import { resolveLocale } from '@/lib/i18n/locale';
 import { withLocalizedDefaultSections } from '@/lib/utils/section-helpers';
+import { runningHeaderCss } from '@/lib/print/running-header';
 
 type PageProps = {
   params: Promise<{ id: string }>;
@@ -33,7 +39,13 @@ type PageProps = {
     compactMode?: string;
     showContactIcons?: string;
     accentColor?: string;
+    linkStyle?: string;
+    listSkills?: string;
+    listLanguages?: string;
+    listCertifications?: string;
+    listAwards?: string;
     lang?: string;
+    draft?: string;
   }>;
 };
 
@@ -67,6 +79,20 @@ function parseAccentColor(value: string | undefined): AccentColor {
   return DEFAULT_TEMPLATE_SETTINGS.accentColor;
 }
 
+/** Parse the project link style; anything unknown prints as the default. */
+function parseLinkStyle(value: string | undefined): LinkStyle {
+  return LINK_STYLES.includes(value as LinkStyle)
+    ? (value as LinkStyle)
+    : DEFAULT_TEMPLATE_SETTINGS.linkStyle;
+}
+
+/** Parse one list row's style: pills or commas. */
+function parseListStyle(value: string | undefined, row: ListRow): ListStyle {
+  return LIST_STYLES.includes(value as ListStyle)
+    ? (value as ListStyle)
+    : DEFAULT_TEMPLATE_SETTINGS.listStyle[row];
+}
+
 /**
  * Parse boolean from string
  */
@@ -76,10 +102,44 @@ function parseBoolean(value: string | undefined, defaultValue: boolean): boolean
   return defaultValue;
 }
 
-async function fetchResumeData(id: string): Promise<ResumeData> {
-  const res = await fetch(`${API_BASE}/resumes?resume_id=${encodeURIComponent(id)}`, {
-    cache: 'no-store',
-  });
+/**
+ * The photo of a photo CV, or null. Page-fit drafts render under their source
+ * resume's id, so they get its photo too: it changes the header's height and so
+ * the page count. A photo that can't load never blocks the PDF.
+ */
+async function fetchResumePhoto(id: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${API_BASE}/resumes/${encodeURIComponent(id)}/photo`, {
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      // 404 is a resume that no longer exists; one with no photo answers 200
+      // with `photo: null`.
+      if (res.status !== 404) {
+        console.error('Failed to load resume photo:', { status: res.status });
+      }
+      return null;
+    }
+    return ((await res.json()) as { photo: string | null }).photo;
+  } catch (error) {
+    console.error('Failed to load resume photo:', {
+      error: error instanceof Error ? error.message : 'Unknown error',
+    });
+    return null;
+  }
+}
+
+async function fetchResumeData(id: string, draftToken?: string): Promise<ResumeData> {
+  // A page-fit draft renders under its source resume's id, so a malformed token
+  // must fail, not fall back to measuring the saved resume.
+  if (draftToken !== undefined && !/^[a-f0-9]{32}$/.test(draftToken)) {
+    throw new Error('Malformed page-fit draft token.');
+  }
+  const url =
+    draftToken !== undefined
+      ? `${API_BASE}/resumes/render-drafts/${draftToken}`
+      : `${API_BASE}/resumes?resume_id=${encodeURIComponent(id)}`;
+  const res = await fetch(url, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`Failed to load resume (status ${res.status}).`);
   }
@@ -111,8 +171,8 @@ async function fetchResumeData(id: string): Promise<ResumeData> {
  */
 function parseSpacingLevel(value: string | undefined, defaultValue: SpacingLevel): SpacingLevel {
   if (!value) return defaultValue;
-  const num = parseInt(value, 10);
-  if (isNaN(num) || num < 1 || num > 5) return defaultValue;
+  const num = Number.parseInt(value, 10);
+  if (Number.isNaN(num) || num < 1 || num > 5) return defaultValue;
   return num as SpacingLevel;
 }
 
@@ -121,8 +181,8 @@ function parseSpacingLevel(value: string | undefined, defaultValue: SpacingLevel
  */
 function parseMargin(value: string | undefined, defaultValue: number): number {
   if (!value) return defaultValue;
-  const num = parseInt(value, 10);
-  if (isNaN(num)) return defaultValue;
+  const num = Number.parseInt(value, 10);
+  if (Number.isNaN(num)) return defaultValue;
   return Math.max(5, Math.min(25, num));
 }
 
@@ -138,7 +198,10 @@ function parseTemplate(value: string | undefined): TemplateType {
     value === 'modern-two-column' ||
     value === 'latex' ||
     value === 'clean' ||
-    value === 'vivid'
+    value === 'vivid' ||
+    value === 'vivid-single' ||
+    value === 'modern-deedy' ||
+    value === 'deedy'
   ) {
     return value;
   }
@@ -158,7 +221,27 @@ function parsePageSize(value: string | undefined): PageSize {
 export default async function PrintResumePage({ params, searchParams }: PageProps) {
   const resolvedParams = await params;
   const resolvedSearchParams = searchParams ? await searchParams : undefined;
-  const resumeData = await fetchResumeData(resolvedParams.id);
+  const draftToken = resolvedSearchParams?.draft;
+  let resumeData: ResumeData;
+  // Started together: the photo request mustn't wait for the resume. It never
+  // rejects, so leaving it unawaited on the error path below is safe.
+  const resumeRequest = fetchResumeData(resolvedParams.id, draftToken);
+  const photoRequest = fetchResumePhoto(resolvedParams.id);
+  try {
+    resumeData = await resumeRequest;
+  } catch (error) {
+    // Render a marker the PDF renderer waits for, so a resume that cannot load
+    // (an expired page-fit draft, an unreachable backend) fails fast instead
+    // of timing out.
+    console.error(draftToken ? 'Failed to load page-fit draft:' : 'Failed to load resume:', {
+      error: error instanceof Error ? error.message : 'Unknown error',
+    });
+    return draftToken ? (
+      <div data-print-error="draft-unavailable">Draft unavailable</div>
+    ) : (
+      <div data-print-error="resume-unavailable">Resume unavailable</div>
+    );
+  }
   const locale = resolveLocale(resolvedSearchParams?.lang);
   const t = (key: string, params?: Record<string, string | number>) =>
     translate(locale, key, params);
@@ -179,6 +262,7 @@ export default async function PrintResumePage({ params, searchParams }: PageProp
     languages: t('resume.sections.languages'),
     awards: t('resume.sections.awards'),
     links: t('resume.sections.links'),
+    earlierExperience: t('resume.sections.earlierExperience'),
   };
   const fallbackLabels = {
     name: t('resume.defaults.name'),
@@ -235,6 +319,13 @@ export default async function PrintResumePage({ params, searchParams }: PageProp
       DEFAULT_TEMPLATE_SETTINGS.showContactIcons
     ),
     accentColor: parseAccentColor(resolvedSearchParams?.accentColor),
+    linkStyle: parseLinkStyle(resolvedSearchParams?.linkStyle),
+    listStyle: {
+      skills: parseListStyle(resolvedSearchParams?.listSkills, 'skills'),
+      languages: parseListStyle(resolvedSearchParams?.listLanguages, 'languages'),
+      certifications: parseListStyle(resolvedSearchParams?.listCertifications, 'certifications'),
+      awards: parseListStyle(resolvedSearchParams?.listAwards, 'awards'),
+    },
   };
 
   // Note: Margins are applied by Playwright's PDF renderer (not here)
@@ -250,8 +341,15 @@ export default async function PrintResumePage({ params, searchParams }: PageProp
     // `lang` also drives Chromium's own font fallback during PDF render, which
     // matters for the CJK faces (L-08).
     <div className="resume-print bg-white" lang={locale}>
+      {/* "Name · 2 / 3" on pages 2+; the CSS string is fully escaped. */}
+      <style
+        dangerouslySetInnerHTML={{
+          __html: runningHeaderCss(localizedResumeData.personalInfo?.name),
+        }}
+      />
       <Resume
         resumeData={localizedResumeData}
+        photo={await photoRequest}
         template={settings.template}
         settings={printSettings}
         locale={locale}

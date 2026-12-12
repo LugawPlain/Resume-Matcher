@@ -60,17 +60,26 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return !Array.isArray(value);
 }
 
-function isResumeDataShape(value: unknown): value is ResumeData {
+export function isResumeDataShape(value: unknown): value is ResumeData {
   if (!isObjectRecord(value)) {
     return false;
   }
 
   return (
-    isObjectRecord(value.personalInfo) &&
-    Array.isArray(value.workExperience) &&
-    Array.isArray(value.education) &&
-    Array.isArray(value.personalProjects) &&
-    isObjectRecord(value.additional)
+    [
+      'personalInfo',
+      'summary',
+      'workExperience',
+      'education',
+      'personalProjects',
+      'additional',
+    ].some((key) => key in value) &&
+    (value.personalInfo === undefined || isObjectRecord(value.personalInfo)) &&
+    (value.summary === undefined || typeof value.summary === 'string') &&
+    (value.workExperience === undefined || Array.isArray(value.workExperience)) &&
+    (value.education === undefined || Array.isArray(value.education)) &&
+    (value.personalProjects === undefined || Array.isArray(value.personalProjects)) &&
+    (value.additional === undefined || isObjectRecord(value.additional))
   );
 }
 
@@ -226,4 +235,58 @@ export const safeStorage = {
       return false;
     }
   },
+};
+
+// -- The builder's resume draft for one resume ID (scoped key, legacy fallback) --
+
+/** A draft together with the storage key it was read from. */
+export type StoredResumeDraft = ResumeDraftEnvelope & { storageKey: string };
+
+const withStorageKey = (
+  draft: ResumeDraftEnvelope | null,
+  storageKey: string
+): StoredResumeDraft | null => {
+  return draft ? { ...draft, storageKey } : null;
+};
+
+export const readStoredResumeDraft = (resumeId: string | null): StoredResumeDraft | null => {
+  const scopedKey = getResumeDraftStorageKey(resumeId);
+  const scopedDraft = withStorageKey(
+    parseResumeDraft(safeStorage.get(scopedKey), resumeId),
+    scopedKey
+  );
+  if (scopedDraft) {
+    return scopedDraft;
+  }
+
+  const legacyDraft = withStorageKey(
+    parseResumeDraft(safeStorage.get(LEGACY_RESUME_DRAFT_STORAGE_KEY), resumeId, Date.now(), {
+      allowLegacyPlainData: !resumeId,
+    }),
+    LEGACY_RESUME_DRAFT_STORAGE_KEY
+  );
+
+  return legacyDraft;
+};
+
+export const writeStoredResumeDraft = (resumeId: string | null, data: ResumeData): boolean => {
+  try {
+    return safeStorage.set(
+      getResumeDraftStorageKey(resumeId),
+      JSON.stringify(buildResumeDraft(resumeId, data))
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const clearStoredResumeDraft = (resumeId: string | null): void => {
+  // Only clear this resume's own scoped key. Removing the legacy key here too
+  // would destroy a pre-upgrade draft for a *different* (new, unsaved) resume,
+  // which the read path deliberately only surfaces when there is no resumeId.
+  safeStorage.remove(getResumeDraftStorageKey(resumeId));
+};
+
+export const clearResumeDraftStorageKey = (storageKey: string): void => {
+  safeStorage.remove(storageKey);
 };

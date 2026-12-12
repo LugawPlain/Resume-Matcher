@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_BASE, apiFetch, apiPost, getUploadUrl } from '@/lib/api/client';
+import {
+  API_BASE,
+  DEFAULT_TIMEOUT_MS,
+  apiFetch,
+  apiPost,
+  getRequestTimeoutMs,
+  getUploadUrl,
+  setRequestTimeoutSeconds,
+} from '@/lib/api/client';
 
 /**
  * The single backend client. Tests cover URL resolution, JSON POST shape, and
@@ -16,6 +24,7 @@ describe('api client', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -47,6 +56,31 @@ describe('api client', () => {
     });
   });
 
+  it('preserves response origin metadata through body buffering', async () => {
+    const original = new Response('done');
+    Object.defineProperties(original, {
+      url: { value: 'https://example.com/final' },
+      redirected: { value: true },
+      type: { value: 'cors' },
+    });
+    fetchMock.mockResolvedValueOnce(original);
+    const response = await apiFetch('/redirect');
+    expect(response.url).toBe('https://example.com/final');
+    expect(response.redirected).toBe(true);
+    expect(response.type).toBe('cors');
+    expect(await response.text()).toBe('done');
+  });
+
+  it.each(['user left', new Error('user left')])(
+    'normalizes custom caller cancellation: %s',
+    async (reason) => {
+      fetchMock.mockReturnValueOnce(new Promise<Response>(() => undefined));
+      const controller = new AbortController();
+      const request = apiFetch('/cancel', { signal: controller.signal });
+      controller.abort(reason);
+      await expect(request).rejects.toMatchObject({ name: 'AbortError', cause: reason });
+    }
+  );
   describe('apiPost', () => {
     it('sends a JSON body with POST + Content-Type', async () => {
       await apiPost('/jobs/upload', { job_descriptions: ['x'] });
@@ -92,5 +126,124 @@ describe('api client', () => {
         vi.useRealTimers();
       }
     });
+
+    it('waits as long as the server says it lets an AI operation run', async () => {
+      // A local model gets 300s on the server; giving up at the built-in 240s
+      // would end a request the server is still answering.
+      vi.useFakeTimers();
+      try {
+        setRequestTimeoutSeconds(300);
+        fetchMock.mockImplementation(
+          (_url: string, init: RequestInit) =>
+            new Promise((_resolve, reject) => {
+              init.signal?.addEventListener('abort', () => {
+                const e = new Error('The operation was aborted');
+                e.name = 'AbortError';
+                reject(e);
+              });
+            })
+        );
+        let settled = false;
+        const promise = apiFetch('/slow');
+        const expectation = expect(promise).rejects.toThrow(/timed out/i);
+        void promise.catch(() => {
+          settled = true;
+        });
+        await vi.advanceTimersByTimeAsync(299_000);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await expectation;
+      } finally {
+        setRequestTimeoutSeconds(DEFAULT_TIMEOUT_MS / 1000);
+        vi.useRealTimers();
+      }
+    });
+
+    it('ignores a server timeout that is not a positive number', () => {
+      for (const bad of [Number.NaN, 0, -5, undefined]) {
+        setRequestTimeoutSeconds(bad);
+        expect(getRequestTimeoutMs()).toBe(DEFAULT_TIMEOUT_MS);
+      }
+    });
+
+    it('keeps the deadline active while the response body is pending', async () => {
+      vi.useFakeTimers();
+      let requestSignal: AbortSignal | undefined;
+      fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => {
+        requestSignal = init.signal ?? undefined;
+        return Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start() {
+                // Keep the body open past the request deadline.
+              },
+            }),
+            { headers: { 'content-type': 'application/json' } }
+          )
+        );
+      });
+
+      const request = apiFetch('/slow-body', undefined, 20);
+      const expectation = expect(request).rejects.toThrow(/timed out/i);
+
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expectation;
+      expect(requestSignal?.aborted).toBe(true);
+    });
+
+    it('propagates caller cancellation while a response body is pending', async () => {
+      let requestSignal: AbortSignal | undefined;
+      fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => {
+        requestSignal = init.signal ?? undefined;
+        return Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start() {
+                // The controlled stream deliberately ignores the fetch signal.
+              },
+            })
+          )
+        );
+      });
+      const caller = new AbortController();
+      const request = apiFetch('/cancel-body', { signal: caller.signal }, 5000);
+      const expectation = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+
+      caller.abort();
+
+      await expectation;
+      expect(requestSignal?.aborted).toBe(true);
+    });
+
+    it.each([
+      ['json', new Response('{"ready":true}', { headers: { 'content-type': 'application/json' } })],
+      ['blob', new Response('pdf-bytes', { headers: { 'content-type': 'application/pdf' } })],
+    ] as const)(
+      'cleans up the deadline after normal %s body completion',
+      async (reader, fixture) => {
+        vi.useFakeTimers();
+        let requestSignal: AbortSignal | undefined;
+        fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => {
+          requestSignal = init.signal ?? undefined;
+          return Promise.resolve(fixture);
+        });
+        const caller = new AbortController();
+        const response = await apiFetch('/finite-body', { signal: caller.signal }, 20);
+
+        if (reader === 'json') {
+          await expect(response.json()).resolves.toEqual({ ready: true });
+        } else {
+          await expect(response.blob()).resolves.toMatchObject({
+            size: 9,
+            type: 'application/pdf',
+          });
+        }
+
+        caller.abort();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(requestSignal?.aborted).toBe(false);
+      }
+    );
   });
 });

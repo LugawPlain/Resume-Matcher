@@ -10,7 +10,9 @@ keeps `main`/`dev` green without touching contributor PRs.
 
 `pre-push` runs before every `git push` and **blocks the push if anything is red**:
 
-1. **Backend test suite** — `uv run pytest` in `apps/backend` (~8s). Deterministic;
+1. **Backend test suite** — `uv run pytest` in `apps/backend`, on up to 4 workers
+   when the dev extras (pytest-xdist) are installed (about 40s; about 2 minutes
+   serially). Deterministic;
    the LLM-as-judge evals are excluded by default (`addopts -m "not eval"`), so
    it makes **no network/LLM calls**.
 2. **Frontend locale parity** — `scripts/check_locale_parity.py` verifies every
@@ -21,6 +23,11 @@ keeps `main`/`dev` green without touching contributor PRs.
    and the local vitest binary are present (git hooks may run without nvm's
    `node` on `PATH`); otherwise skipped with a warning. A full `tsc`/`next build`
    is intentionally not run here.
+4. **Actions lockfile** — `gh actions-lock --verify-local` checks that every
+   action in `.github/workflows/` is pinned in `.github/workflows/actions.lock`.
+   Offline, no token. Skipped with a warning when the `gh` extension isn't
+   installed (`gh extension install github/gh-actions-lock`). After editing a
+   workflow, run `gh actions-lock` and commit the updated lockfile.
 
 All checks always run, so you see **all** failures at once.
 
@@ -50,8 +57,6 @@ git config --unset core.hooksPath   # disable the hooks entirely
 ```bash
 cd apps/backend && uv run pytest          # backend suite
 python3 scripts/check_locale_parity.py    # locale parity (from repo root)
+gh actions-lock --verify-local            # actions lockfile (from repo root)
 cd apps/frontend && npm run test          # frontend suite (vitest)
 ```
-
-See [`docs/agent/testing-strategy.md`](../docs/agent/testing-strategy.md) for the
-full testing strategy this gate enforces.

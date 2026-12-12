@@ -1,36 +1,35 @@
 'use client';
 
-import React, { useState, useEffect, Suspense, useCallback, useMemo, useRef } from 'react';
-import Image from 'next/image';
+import { useState, useEffect, Suspense, useCallback, useMemo, useRef } from 'react';
+import { useReducedMotion } from 'motion/react';
 import { useSearchParams, useRouter } from 'next/navigation';
+import dynamic from 'next/dynamic';
 import { type ResumeData } from '@/components/dashboard/resume-component';
-import { ResumeForm } from './resume-form';
-import { FormattingControls } from './formatting-controls';
-import { CoverLetterEditor } from './cover-letter-editor';
-import { OutreachEditor } from './outreach-editor';
-import { CoverLetterPreview } from './cover-letter-preview';
-import { OutreachPreview } from './outreach-preview';
+import { ResumePhotoField } from './forms/resume-photo-field';
 import { GeneratePrompt } from './generate-prompt';
-import { InterviewPrepView } from './interview-prep-view';
+import { CommunityLinks } from '@/components/common/community-links';
 import { Button } from '@/components/ui/button';
 import { RetroTabs } from '@/components/ui/retro-tabs';
+import { previewSectionAt } from '@/lib/builder/preview-section';
+import { cn } from '@/lib/utils';
+import { PageHeader } from '@/components/ui/page-header';
+import { PanelHeader } from '@/components/ui/panel-header';
+import { StatusIndicator } from '@/components/ui/status-indicator';
+import { EmptyState } from '@/components/ui/empty-state';
+import { Alert } from '@/components/ui/alert';
 import { ConfirmDialog, type ConfirmDialogProps } from '@/components/ui/confirm-dialog';
-import {
-  Download,
-  Save,
-  AlertTriangle,
-  ArrowLeft,
-  RotateCcw,
-  Copy,
-  Check,
-  Sparkles,
-  Loader2,
-} from 'lucide-react';
+import { toast } from '@/components/ui/toast';
+import { DownloadSimple } from '@/components/ui/icons/download-simple';
+import { FloppyDisk } from '@/components/ui/icons/floppy-disk';
+import { ArrowLeft } from '@/components/ui/icons/arrow-left';
+import { ArrowCounterClockwise } from '@/components/ui/icons/arrow-counter-clockwise';
+import { SpinnerGap } from '@/components/ui/icons/spinner-gap';
 import {
   useResumePreview,
   type InterviewPrepData,
 } from '@/components/common/resume_previewer_context';
 import { PaginatedPreview } from '@/components/preview';
+import { SplitPanes } from './split-panes';
 import {
   downloadResumePdf,
   downloadCoverLetterPdf,
@@ -43,43 +42,227 @@ import {
   generateCoverLetter,
   generateOutreachMessage,
   generateInterviewPrep,
-  fetchJobDescription,
 } from '@/lib/api/resume';
-import { JDComparisonView } from './jd-comparison-view';
-import { RegenerateWizard } from './regenerate-wizard';
 import { useRegenerateWizard } from '@/hooks/use-regenerate-wizard';
+import type { RegenerateWizardStep } from './regenerate-wizard';
+import { PartLoadFailed, withFallback } from '@/components/common/lazy-fallback';
+import { useResumeFormatting } from '@/hooks/use-resume-formatting';
+import { useJobContext } from '@/hooks/use-job-context';
+import { useResumePhoto } from '@/hooks/use-resume-photo';
 import { useTranslations } from '@/lib/i18n';
-import { type TemplateSettings, DEFAULT_TEMPLATE_SETTINGS } from '@/lib/types/template-settings';
 import { withLocalizedDefaultSections } from '@/lib/utils/section-helpers';
 import { useLanguage } from '@/lib/context/language-context';
 import { buildResumeFilename, downloadBlobAsFile, openUrlInNewTab } from '@/lib/utils/download';
 import { normalizeResumeForRender, normalizeResumeForSave } from '@/lib/utils/resume-normalization';
 import {
-  buildResumeDraft,
+  clearResumeDraftStorageKey,
+  clearStoredResumeDraft,
   getResumeDraftStorageKey,
-  LEGACY_RESUME_DRAFT_STORAGE_KEY,
-  parseResumeDraft,
-  safeStorage,
+  isResumeDataShape,
+  isSameResumeData,
+  readStoredResumeDraft,
   shouldPromptForDraftRestore,
-  type ResumeDraftEnvelope,
+  writeStoredResumeDraft,
+  type StoredResumeDraft,
 } from '@/lib/utils/resume-draft-storage';
-import type { RegenerateItemInput } from '@/lib/api/enrichment';
+import { nextSaveDelay } from '@/lib/builder/save-schedule';
+import {
+  initialResumeSync,
+  resumeSync,
+  type ResumeSyncEvent,
+  type ResumeSyncState,
+} from '@/lib/builder/resume-sync';
+import {
+  attachmentSync,
+  initialAttachment,
+  type AttachmentEvent,
+  type AttachmentPart,
+  type AttachmentState,
+} from '@/lib/builder/attachment-sync';
+import {
+  experienceRegenerateItems,
+  projectRegenerateItems,
+  skillsRegenerateItem,
+} from '@/lib/builder/regenerate-items';
+import {
+  agentVersionOf,
+  trackOwnWrite,
+  type AgentPart,
+  type OwnWrites,
+  type ServerResume,
+} from '@/lib/builder/agent-sync';
+import type { AgentTask } from '@/components/agent/agent-prompt-dialog';
+import { useAgentRefresh } from '@/hooks/use-agent-refresh';
+import { clearResumeWizardCompletion } from '@/lib/utils/resume-wizard-storage';
+import { clearInterviewPractice } from '@/lib/utils/interview-practice-storage';
+import {
+  clearAttachmentDraft,
+  readAttachmentDraft,
+  writeAttachmentDraft,
+  type AttachmentDraftEnvelope,
+} from '@/lib/utils/attachment-draft-storage';
 
-type TabId = 'resume' | 'cover-letter' | 'outreach' | 'interview-prep' | 'jd-match';
-type JobContextStatus = 'idle' | 'loading' | 'available' | 'missing';
+// The panels of the tabs other than Resume, and the regenerate wizard, load as
+// their own chunks: they sat in /builder's first-load JS though the page opens
+// on the Resume tab.
+// The resume form brings dnd-kit; it loads while the resume is fetched.
+const ResumeForm = dynamic(() =>
+  withFallback(
+    import('./resume-form').then((m) => m.ResumeForm),
+    'Resume form',
+    PartLoadFailed
+  )
+);
+const FormattingControls = dynamic(() =>
+  withFallback(
+    import('./formatting-controls').then((m) => m.FormattingControls),
+    'Formatting controls',
+    PartLoadFailed
+  )
+);
+const CoverLetterEditor = dynamic(() =>
+  withFallback(
+    import('./cover-letter-editor').then((m) => m.CoverLetterEditor),
+    'Cover letter editor',
+    PartLoadFailed
+  )
+);
+const OutreachEditor = dynamic(() =>
+  withFallback(
+    import('./outreach-editor').then((m) => m.OutreachEditor),
+    'Outreach editor',
+    PartLoadFailed
+  )
+);
+const CoverLetterPreview = dynamic(() =>
+  withFallback(
+    import('./cover-letter-preview').then((m) => m.CoverLetterPreview),
+    'Cover letter preview',
+    PartLoadFailed
+  )
+);
+const OutreachPreview = dynamic(() =>
+  withFallback(
+    import('./outreach-preview').then((m) => m.OutreachPreview),
+    'Outreach preview',
+    PartLoadFailed
+  )
+);
+const InterviewPrepView = dynamic(() =>
+  withFallback(
+    import('./interview-prep-view').then((m) => m.InterviewPrepView),
+    'Interview practice',
+    PartLoadFailed
+  )
+);
+const InterviewBrief = dynamic(() =>
+  withFallback(
+    import('./interview-prep-view').then((m) => m.InterviewBrief),
+    'Interview brief',
+    PartLoadFailed
+  )
+);
+const JDComparisonView = dynamic(() =>
+  withFallback(
+    import('./jd-comparison-view').then((m) => m.JDComparisonView),
+    'JD match',
+    PartLoadFailed
+  )
+);
+const AtsCheckView = dynamic(() =>
+  withFallback(
+    import('./ats-check-view').then((m) => m.AtsCheckView),
+    'ATS check',
+    PartLoadFailed
+  )
+);
+const WritingPanel = dynamic(() =>
+  withFallback(
+    import('./writing-panel').then((m) => m.WritingPanel),
+    'Writing panel',
+    PartLoadFailed
+  )
+);
+const AtsScorePanel = dynamic(() =>
+  withFallback(
+    import('./ats-score-panel').then((m) => m.AtsScorePanel),
+    'ATS score panel',
+    PartLoadFailed
+  )
+);
 
-const SETTINGS_STORAGE_KEY = 'resume_builder_settings';
-const TAB_IDS: TabId[] = ['resume', 'cover-letter', 'outreach', 'interview-prep', 'jd-match'];
-const RESUME_AUTOSAVE_DEBOUNCE_MS = 2500;
-const RESUME_AUTOSAVE_MAX_WAIT_MS = 12000;
-// Floor for the computed delay. Without it, once an unsynced streak exceeds the
-// max wait the delay pins to 0 and every keystroke schedules an immediate
-// full-document PATCH.
-// This floor deliberately wins over the remaining max-wait budget, so a save
-// can land up to MIN_DELAY after MAX_WAIT elapses. MAX_WAIT is a target for
-// how long edits may stay unsynced, not a hard deadline — dropping the floor
-// to honour it exactly is what produced one PATCH per keystroke.
-const RESUME_AUTOSAVE_MIN_DELAY_MS = 500;
+/**
+ * Stands in for the regenerate wizard if its code fails to load. The wizard is
+ * mounted closed, so this shows nothing until it is opened; then it says the
+ * part didn't load and closes again.
+ */
+function RegenerateWizardLoadFailed({
+  step,
+  onClose,
+}: {
+  step: RegenerateWizardStep;
+  onClose: () => void;
+}) {
+  const { t } = useTranslations();
+  useEffect(() => {
+    if (step === 'idle') return;
+    toast.error(t('common.partLoadFailed'));
+    onClose();
+  }, [step, onClose, t]);
+  return null;
+}
+
+const RegenerateWizard = dynamic(() =>
+  withFallback(
+    import('./regenerate-wizard').then((m) => m.RegenerateWizard),
+    'Regenerate wizard',
+    RegenerateWizardLoadFailed
+  )
+);
+
+/**
+ * Stands in for the agent prompt dialog if its code fails to load: when a task
+ * opens it, it says the part didn't load and closes again.
+ */
+function AgentPromptLoadFailed({ task, onClose }: { task: AgentTask | null; onClose: () => void }) {
+  const { t } = useTranslations();
+  useEffect(() => {
+    if (!task) return;
+    toast.error(t('common.partLoadFailed'));
+    onClose();
+  }, [task, onClose, t]);
+  return null;
+}
+
+// Agent mode only, and closed until a task opens it.
+const AgentPromptDialog = dynamic(() =>
+  withFallback(
+    import('@/components/agent/agent-prompt-dialog').then((m) => m.AgentPromptDialog),
+    'Agent prompt dialog',
+    AgentPromptLoadFailed
+  )
+);
+
+type EditorView = 'content' | 'design';
+
+type TabId =
+  | 'resume'
+  | 'cover-letter'
+  | 'outreach'
+  | 'interview-prep'
+  | 'jd-match'
+  | 'ats-check'
+  | 'writing';
+
+const TAB_IDS: TabId[] = [
+  'resume',
+  'cover-letter',
+  'outreach',
+  'interview-prep',
+  'jd-match',
+  'ats-check',
+  'writing',
+];
 
 type Translate = (key: string, params?: Record<string, string | number>) => string;
 
@@ -111,54 +294,40 @@ const buildInitialData = (t: Translate): ResumeData => ({
   },
 });
 
-type StoredResumeDraft = ResumeDraftEnvelope & { storageKey: string };
-
-const withStorageKey = (
-  draft: ResumeDraftEnvelope | null,
-  storageKey: string
-): StoredResumeDraft | null => {
-  return draft ? { ...draft, storageKey } : null;
+type Attachments = Record<AttachmentPart, AttachmentState>;
+const INITIAL_ATTACHMENTS: Attachments = {
+  coverLetter: initialAttachment,
+  outreach: initialAttachment,
 };
 
-const readStoredResumeDraft = (resumeId: string | null): StoredResumeDraft | null => {
-  const scopedKey = getResumeDraftStorageKey(resumeId);
-  const scopedDraft = withStorageKey(
-    parseResumeDraft(safeStorage.get(scopedKey), resumeId),
-    scopedKey
-  );
-  if (scopedDraft) {
-    return scopedDraft;
-  }
+/** What differs between the two attachments: their endpoints, names and messages. */
+const ATTACHMENT_PARTS = {
+  coverLetter: {
+    save: updateCoverLetter,
+    generate: generateCoverLetter,
+    logName: 'cover letter',
+    regenerateDialog: 'cover-letter',
+    saveSuccess: 'builder.alerts.coverLetterSaveSuccess',
+    saveFailed: 'builder.alerts.coverLetterSaveFailed',
+    generateFailed: 'builder.alerts.coverLetterGenerateFailed',
+  },
+  outreach: {
+    save: updateOutreachMessage,
+    generate: generateOutreachMessage,
+    logName: 'outreach message',
+    regenerateDialog: 'outreach',
+    saveSuccess: 'builder.alerts.outreachSaveSuccess',
+    saveFailed: 'builder.alerts.outreachSaveFailed',
+    generateFailed: 'builder.alerts.outreachGenerateFailed',
+  },
+} as const;
 
-  const legacyDraft = withStorageKey(
-    parseResumeDraft(safeStorage.get(LEGACY_RESUME_DRAFT_STORAGE_KEY), resumeId, Date.now(), {
-      allowLegacyPlainData: !resumeId,
-    }),
-    LEGACY_RESUME_DRAFT_STORAGE_KEY
-  );
+interface ResumeBuilderProps {
+  /** The user's coding agent does the AI work: AI actions show a prompt for it. */
+  agentMode?: boolean;
+}
 
-  return legacyDraft;
-};
-
-const writeStoredResumeDraft = (resumeId: string | null, data: ResumeData): void => {
-  safeStorage.set(
-    getResumeDraftStorageKey(resumeId),
-    JSON.stringify(buildResumeDraft(resumeId, data))
-  );
-};
-
-const clearStoredResumeDraft = (resumeId: string | null): void => {
-  // Only clear this resume's own scoped key. Removing the legacy key here too
-  // would destroy a pre-upgrade draft for a *different* (new, unsaved) resume,
-  // which the read path deliberately only surfaces when there is no resumeId.
-  safeStorage.remove(getResumeDraftStorageKey(resumeId));
-};
-
-const clearResumeDraftStorageKey = (storageKey: string): void => {
-  safeStorage.remove(storageKey);
-};
-
-const ResumeBuilderContent = () => {
+const ResumeBuilderContent = ({ agentMode = false }: ResumeBuilderProps) => {
   const { t } = useTranslations();
   const { uiLanguage, contentLanguage } = useLanguage();
   const [notificationDialog, setNotificationDialog] = useState<{
@@ -185,35 +354,33 @@ const ResumeBuilderContent = () => {
 
   const initialData = useMemo(() => buildInitialData(t), [t]);
   const [resumeData, setResumeData] = useState<ResumeData>(() => initialData);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  // The resume's save state (lib/builder/resume-sync.ts). The ref holds the
+  // latest state for callbacks that read it after an await; dispatchSync
+  // returns it so side effects can follow the transition.
+  const syncRef = useRef(initialResumeSync);
+  const [sync, setSync] = useState(initialResumeSync);
+  const dispatchSync = useCallback((event: ResumeSyncEvent): ResumeSyncState => {
+    syncRef.current = resumeSync(syncRef.current, event);
+    setSync(syncRef.current);
+    return syncRef.current;
+  }, []);
+  const hasUnsavedChanges = sync.dirty;
+  const isSaving = sync.manualSaving;
+  const isAutoSaving = sync.autoSaving;
+  const loadingState = sync.load;
+  const autoSaveError = sync.saveFailed ? t('builder.alerts.autoSaveFailed') : null;
+  const canSave = hasUnsavedChanges || Boolean(autoSaveError);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const downloadButtonRef = useRef<HTMLButtonElement>(null);
+  const savePressed = useRef(false);
   const [lastSavedData, setLastSavedData] = useState<ResumeData>(() => initialData);
-  const [isSaving, setIsSaving] = useState(false);
-  const [isAutoSaving, setIsAutoSaving] = useState(false);
-  const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<number | null>(null);
   const [pendingDraftRestore, setPendingDraftRestore] = useState<StoredResumeDraft | null>(null);
+  const [pendingAttachmentDraftRestore, setPendingAttachmentDraftRestore] =
+    useState<AttachmentDraftEnvelope | null>(null);
   const [showLeaveWithLocalDraftDialog, setShowLeaveWithLocalDraftDialog] = useState(false);
+  const [hasCurrentLocalDraft, setHasCurrentLocalDraft] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
-  const [loadingState, setLoadingState] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
-  const [templateSettings, setTemplateSettings] = useState<TemplateSettings>(() => {
-    if (typeof window === 'undefined') return DEFAULT_TEMPLATE_SETTINGS;
-    try {
-      const saved = safeStorage.get(SETTINGS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        return {
-          ...DEFAULT_TEMPLATE_SETTINGS,
-          ...parsed,
-          margins: { ...DEFAULT_TEMPLATE_SETTINGS.margins, ...parsed.margins },
-          spacing: { ...DEFAULT_TEMPLATE_SETTINGS.spacing, ...parsed.spacing },
-          fontSize: { ...DEFAULT_TEMPLATE_SETTINGS.fontSize, ...parsed.fontSize },
-        };
-      }
-    } catch {
-      // fall through to defaults
-    }
-    return DEFAULT_TEMPLATE_SETTINGS;
-  });
   const { improvedData } = useResumePreview();
   const improvedPreview = improvedData?.data?.resume_preview;
   const improvedCoverLetter = improvedData?.data?.cover_letter;
@@ -222,15 +389,17 @@ const ResumeBuilderContent = () => {
   const searchParams = useSearchParams();
   const router = useRouter();
   const resumeId = searchParams.get('id');
-  // Monotonic edit counter. It is deliberately never reset: two savers can be
-  // in flight (a queued manual flush behind an autosave), and resetting it to 0
-  // on whichever finishes first invalidated the other's captured baseline, so a
-  // save that actually succeeded reported failure. "Everything is synced" is
-  // now `editVersionRef === syncedVersionRef`, which no other saver can forge.
-  const editVersionRef = useRef(0);
-  const syncedVersionRef = useRef(0);
+  const { templateSettings, formattingSaveFailed, handleSettingsChange, applySavedSettings } =
+    useResumeFormatting(resumeId, loadingState === 'loaded');
   const resumeSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const unsyncedSinceRef = useRef<number | null>(null);
+  const documentIsActiveRef = useRef(true);
+
+  useEffect(() => {
+    documentIsActiveRef.current = true;
+    return () => {
+      documentIsActiveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (resumeId || hasUnsavedChanges || improvedPreview) {
@@ -246,33 +415,79 @@ const ResumeBuilderContent = () => {
 
   // Tab state
   const [activeTab, setActiveTab] = useState<TabId>(() => getTabFromSearchParams(searchParams));
+  // The resume editor shows the content or the design (template and formatting).
+  const [editorView, setEditorView] = useState<EditorView>('content');
+  const editorPaneRef = useRef<HTMLDivElement>(null);
+  const [scrollTarget, setScrollTarget] = useState<{ sectionId: string } | null>(null);
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
     setActiveTab(getTabFromSearchParams(searchParams));
   }, [searchParams]);
 
-  // Cover letter & outreach state
-  const [coverLetter, setCoverLetter] = useState('');
-  const [outreachMessage, setOutreachMessage] = useState('');
+  // Cover letter & outreach state (lib/builder/attachment-sync.ts), one store
+  // keyed by part; the ref serves reads after an await, as for the resume.
+  const attachmentsRef = useRef<Attachments>(INITIAL_ATTACHMENTS);
+  const [attachments, setAttachments] = useState<Attachments>(INITIAL_ATTACHMENTS);
+  const dispatchAttachment = useCallback(
+    (part: AttachmentPart, event: AttachmentEvent): Attachments => {
+      attachmentsRef.current = {
+        ...attachmentsRef.current,
+        [part]: attachmentSync(attachmentsRef.current[part], event),
+      };
+      setAttachments(attachmentsRef.current);
+      return attachmentsRef.current;
+    },
+    []
+  );
+  const coverLetter = attachments.coverLetter.value;
+  const outreachMessage = attachments.outreach.value;
+  const isCoverLetterSaving = attachments.coverLetter.savesInFlight > 0;
+  const isOutreachSaving = attachments.outreach.savesInFlight > 0;
+  const hasUnsavedCoverLetter = attachments.coverLetter.unsaved;
+  const hasUnsavedOutreach = attachments.outreach.unsaved;
   const [interviewPrep, setInterviewPrep] = useState<InterviewPrepData | null>(null);
-  const [isCoverLetterSaving, setIsCoverLetterSaving] = useState(false);
-  const [isOutreachSaving, setIsOutreachSaving] = useState(false);
-  const [isCopied, setIsCopied] = useState(false);
+  const [hasCurrentAttachmentDraft, setHasCurrentAttachmentDraft] = useState(false);
+  const hasCurrentRecoveryDraft =
+    (!hasUnsavedChanges || hasCurrentLocalDraft) &&
+    (!(hasUnsavedCoverLetter || hasUnsavedOutreach) || hasCurrentAttachmentDraft);
+  // Each part's saves and generations run one at a time, in order.
+  const attachmentQueuesRef = useRef<Record<AttachmentPart, Promise<void>>>({
+    coverLetter: Promise.resolve(),
+    outreach: Promise.resolve(),
+  });
   const [resumeTitle, setResumeTitle] = useState<string | null>(null);
 
   // On-demand generation state
   const [isTailoredResume, setIsTailoredResume] = useState(false);
-  const [isGeneratingCoverLetter, setIsGeneratingCoverLetter] = useState(false);
-  const [isGeneratingOutreach, setIsGeneratingOutreach] = useState(false);
+  const [generating, setGenerating] = useState<Record<AttachmentPart, boolean>>({
+    coverLetter: false,
+    outreach: false,
+  });
   const [isGeneratingInterviewPrep, setIsGeneratingInterviewPrep] = useState(false);
   const [interviewPrepError, setInterviewPrepError] = useState<string | null>(null);
   const [showRegenerateDialog, setShowRegenerateDialog] = useState<
     'cover-letter' | 'outreach' | 'interview-prep' | null
   >(null);
+  const [agentTask, setAgentTask] = useState<AgentTask | null>(null);
+  // Agent mode: the agent's saved version, waiting while the user has unsaved
+  // edits to the same part, and when one was last applied here.
+  const [agentUpdate, setAgentUpdate] = useState<ServerResume | null>(null);
+  const [agentAppliedAt, setAgentAppliedAt] = useState<number | null>(null);
+  // Remounts the resume form only when the agent replaced the resume itself, so
+  // in-progress form state survives agent updates to other parts.
+  const [resumeFormKey, setResumeFormKey] = useState(0);
+  const ownWritesRef = useRef<OwnWrites>({ pending: 0, epoch: 0 });
+  const lastSavedDataRef = useRef<ResumeData>(initialData);
+  const agentCheckRunningRef = useRef(false);
+  const dismissedAgentVersionRef = useRef<string | null>(null);
 
-  // JD comparison state
-  const [jobDescription, setJobDescription] = useState<string | null>(null);
-  const [jobContextStatus, setJobContextStatus] = useState<JobContextStatus>('idle');
+  // The photo of a photo CV: its own resource, saved by the field, not by autosave.
+  const { photo, setPhoto } = useResumePhoto(resumeId);
+
+  // The job this resume was tailored to, for JD Match and the ATS check.
+  const { jobDescription, jobKeywords, jobCompany, jobForcedKeywords, jobContextStatus } =
+    useJobContext(resumeId, isTailoredResume, agentMode);
 
   // AI Regenerate wizard
   const regenerateWizard = useRegenerateWizard({
@@ -291,9 +506,7 @@ const ResumeBuilderContent = () => {
         if (data.processed_resume) {
           setResumeData(data.processed_resume as ResumeData);
           setLastSavedData(data.processed_resume as ResumeData);
-          setHasUnsavedChanges(false);
-          syncedVersionRef.current = editVersionRef.current;
-          unsyncedSinceRef.current = null;
+          dispatchSync({ type: 'regenerated' });
         }
       } catch (error) {
         console.error('Failed to reload resume after applying regenerated changes:', error);
@@ -331,59 +544,67 @@ const ResumeBuilderContent = () => {
   );
 
   // Build regenerate items from canonical resume data so apply checks match the saved snapshot.
-  const experienceItemsForRegenerate: RegenerateItemInput[] = useMemo(() => {
-    return (canonicalResumeDataForPreview.workExperience || []).map((exp, idx) => ({
-      item_id: `exp_${idx}`,
-      item_type: 'experience' as const,
-      title: exp.title ?? '',
-      subtitle: exp.company || undefined,
-      current_content: Array.isArray(exp.description) ? exp.description : [],
-    }));
-  }, [canonicalResumeDataForPreview.workExperience]);
-
-  const projectItemsForRegenerate: RegenerateItemInput[] = useMemo(() => {
-    return (canonicalResumeDataForPreview.personalProjects || []).map((proj, idx) => ({
-      item_id: `proj_${idx}`,
-      item_type: 'project' as const,
-      title: proj.name ?? '',
-      subtitle: proj.role || undefined,
-      current_content: Array.isArray(proj.description) ? proj.description : [],
-    }));
-  }, [canonicalResumeDataForPreview.personalProjects]);
-
-  const skillsItemForRegenerate: RegenerateItemInput | null = useMemo(() => {
-    const skills = canonicalResumeDataForPreview.additional?.technicalSkills;
-    if (skills && skills.length > 0) {
-      return {
-        item_id: 'skills',
-        item_type: 'skills' as const,
-        title: t('builder.regenerate.selectDialog.skills'),
-        current_content: skills,
-      };
-    }
-    return null;
-  }, [canonicalResumeDataForPreview.additional?.technicalSkills, t]);
+  const experienceItemsForRegenerate = useMemo(
+    () => experienceRegenerateItems(canonicalResumeDataForPreview.workExperience),
+    [canonicalResumeDataForPreview.workExperience]
+  );
+  const projectItemsForRegenerate = useMemo(
+    () => projectRegenerateItems(canonicalResumeDataForPreview.personalProjects),
+    [canonicalResumeDataForPreview.personalProjects]
+  );
+  const skillsItemForRegenerate = useMemo(
+    () =>
+      skillsRegenerateItem(
+        canonicalResumeDataForPreview.additional?.technicalSkills,
+        t('builder.regenerate.selectDialog.skills')
+      ),
+    [canonicalResumeDataForPreview.additional?.technicalSkills, t]
+  );
   const localizedResumeDataForPreview = useMemo(
     () => withLocalizedDefaultSections(canonicalResumeDataForPreview, t),
     [canonicalResumeDataForPreview, t]
   );
 
-  // Save template settings to localStorage when they change
+  // Design opens at once: its code loads right after the page has painted. A failed load
+  // shows its fallback when Design opens.
   useEffect(() => {
-    safeStorage.set(SETTINGS_STORAGE_KEY, JSON.stringify(templateSettings));
-  }, [templateSettings]);
+    void import('./formatting-controls').catch(() => undefined);
+  }, []);
+
+  // A click on a section of the resume preview opens that section in the editor.
+  const handlePreviewClick = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as Element;
+    // A link keeps its click, and a click that ends a text selection is for the selection.
+    if (target.closest('a') || window.getSelection()?.isCollapsed === false) return;
+    const sectionId = previewSectionAt(target, localizedResumeDataForPreview, t);
+    if (!sectionId) return;
+    setEditorView('content');
+    setScrollTarget({ sectionId });
+  };
+  useEffect(() => {
+    const pane = editorPaneRef.current;
+    const section = [...(pane?.querySelectorAll<HTMLElement>('[data-section-id]') ?? [])].find(
+      (element) => element.dataset.sectionId === scrollTarget?.sectionId
+    );
+    if (!pane || !section) return;
+    // Only the editor pane scrolls, not the page around it.
+    pane.scrollTo({
+      top: pane.scrollTop + section.getBoundingClientRect().top - pane.getBoundingClientRect().top,
+      behavior: reducedMotion ? 'auto' : 'smooth',
+    });
+  }, [scrollTarget, reducedMotion]);
 
   // Warn user before leaving with unsaved changes
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasUnsavedChanges) {
+      if (hasUnsavedChanges || hasUnsavedCoverLetter || hasUnsavedOutreach) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [hasUnsavedChanges]);
+  }, [hasUnsavedChanges, hasUnsavedCoverLetter, hasUnsavedOutreach]);
 
   useEffect(() => {
     // P0: without this, navigating from resume A to resume B before A's GET
@@ -395,68 +616,75 @@ const ResumeBuilderContent = () => {
 
     const loadResumeData = async () => {
       if (cancelled) return;
-      setLoadingState('loading');
+      dispatchSync({ type: 'loadStarted' });
       setPendingDraftRestore(null);
+      setPendingAttachmentDraftRestore(null);
 
       // Priority 1: Fetch from API if ID is in URL (most reliable)
       if (resumeId) {
         try {
           const data = await fetchResume(resumeId);
           if (cancelled) return;
+          // Prefer processed_resume if available
+          const status = data.raw_resume?.processing_status;
+          if (
+            status === 'processing' ||
+            status === 'failed' ||
+            (status === 'pending' && !isResumeDataShape(data.processed_resume))
+          ) {
+            dispatchSync({ type: 'loadFailed' });
+            return;
+          }
+          let serverData: ResumeData | null = null;
+          if (isResumeDataShape(data.processed_resume)) {
+            serverData = data.processed_resume;
+          } else if (data.raw_resume?.content) {
+            try {
+              const parsed: unknown = JSON.parse(data.raw_resume.content);
+              if (isResumeDataShape(parsed)) serverData = parsed;
+            } catch {
+              // Raw content may still be markdown instead of structured JSON.
+            }
+          }
+          if (!serverData) {
+            // Preserve drafts until a usable server baseline has been read.
+            dispatchSync({ type: 'loadFailed' });
+            return;
+          }
           // Track if this is a tailored resume (has parent_id)
           setIsTailoredResume(Boolean(data.parent_id));
           // Store resume title for downloads
           setResumeTitle(data.title ?? null);
-          // Load cover letter and outreach message if available
-          if (data.cover_letter) {
-            setCoverLetter(data.cover_letter);
-          }
-          if (data.outreach_message) {
-            setOutreachMessage(data.outreach_message);
+          applySavedSettings(data.template_settings);
+          // These values belong to this resume. Explicitly applying empty values
+          // prevents the preceding document's attachment from surviving a switch.
+          const serverCoverLetter = data.cover_letter ?? '';
+          const serverOutreachMessage = data.outreach_message ?? '';
+          dispatchAttachment('coverLetter', { type: 'loaded', content: serverCoverLetter });
+          dispatchAttachment('outreach', { type: 'loaded', content: serverOutreachMessage });
+          const attachmentDraft = readAttachmentDraft(resumeId);
+          if (
+            attachmentDraft &&
+            (attachmentDraft.coverLetter !== serverCoverLetter ||
+              attachmentDraft.outreachMessage !== serverOutreachMessage)
+          ) {
+            setPendingAttachmentDraftRestore(attachmentDraft);
+          } else {
+            clearAttachmentDraft(resumeId);
           }
           setInterviewPrep(data.interview_prep ?? null);
           setInterviewPrepError(null);
-          // Prefer processed_resume if available
-          if (data.processed_resume) {
-            const serverData = data.processed_resume as ResumeData;
-            const localDraft = readStoredResumeDraft(resumeId);
-            setResumeData(serverData);
-            setLastSavedData(serverData);
-            setHasUnsavedChanges(false);
-            syncedVersionRef.current = editVersionRef.current;
-            unsyncedSinceRef.current = null;
-            setAutoSaveError(null);
-            if (shouldPromptForDraftRestore(localDraft, serverData)) {
-              setPendingDraftRestore(localDraft);
-            } else {
-              clearStoredResumeDraft(resumeId);
-            }
-            setLoadingState('loaded');
-            return;
+          const localDraft = readStoredResumeDraft(resumeId);
+          setResumeData(serverData);
+          setLastSavedData(serverData);
+          setHasCurrentLocalDraft(false);
+          if (shouldPromptForDraftRestore(localDraft, serverData)) {
+            setPendingDraftRestore(localDraft);
+          } else {
+            clearStoredResumeDraft(resumeId);
           }
-          // Fallback to parsing raw content
-          if (data.raw_resume?.content) {
-            try {
-              const parsed = JSON.parse(data.raw_resume.content);
-              const serverData = parsed as ResumeData;
-              const localDraft = readStoredResumeDraft(resumeId);
-              setResumeData(serverData);
-              setLastSavedData(serverData);
-              setHasUnsavedChanges(false);
-              syncedVersionRef.current = editVersionRef.current;
-              unsyncedSinceRef.current = null;
-              setAutoSaveError(null);
-              if (shouldPromptForDraftRestore(localDraft, serverData)) {
-                setPendingDraftRestore(localDraft);
-              } else {
-                clearStoredResumeDraft(resumeId);
-              }
-              setLoadingState('loaded');
-              return;
-            } catch {
-              // Raw content is markdown, not JSON
-            }
-          }
+          dispatchSync({ type: 'loadedFromServer' });
+          return;
         } catch (err) {
           if (cancelled) return;
           // Do NOT fall through to the localStorage draft restore below. That
@@ -464,7 +692,7 @@ const ResumeBuilderContent = () => {
           // PATCH a stale draft over a server copy we failed to read and
           // therefore know nothing about. Surface the failure instead.
           console.error('Failed to load resume from API:', err);
-          setLoadingState('error');
+          dispatchSync({ type: 'loadFailed' });
           return;
         }
       }
@@ -474,43 +702,39 @@ const ResumeBuilderContent = () => {
         setIsTailoredResume(Boolean(improvedData?.data?.resume_id && improvedData.data.job_id));
         setResumeData(improvedPreview);
         setLastSavedData(improvedPreview);
-        // Also load cover letter and outreach if present
-        if (improvedCoverLetter) {
-          setCoverLetter(improvedCoverLetter);
-        }
-        if (improvedOutreach) {
-          setOutreachMessage(improvedOutreach);
-        }
+        const contextCoverLetter = improvedCoverLetter ?? '';
+        const contextOutreach = improvedOutreach ?? '';
+        dispatchAttachment('coverLetter', { type: 'loaded', content: contextCoverLetter });
+        dispatchAttachment('outreach', { type: 'loaded', content: contextOutreach });
         setInterviewPrep(improvedInterviewPrep);
         setInterviewPrepError(null);
         // Persist to localStorage as backup
-        writeStoredResumeDraft(resumeId, improvedPreview);
-        setLoadingState('loaded');
+        setHasCurrentLocalDraft(writeStoredResumeDraft(resumeId, improvedPreview));
+        dispatchSync({ type: 'loadedLocally' });
         return;
       }
 
       // Priority 3: Restore from localStorage (browser refresh recovery)
       const savedDraft = readStoredResumeDraft(resumeId);
       if (savedDraft) {
-        setResumeData(savedDraft.data);
-        setLastSavedData(savedDraft.data);
-        setHasUnsavedChanges(true); // Mark as unsaved since it's a draft
-        editVersionRef.current += 1;
-        unsyncedSinceRef.current = Date.now();
-        setLoadingState('loaded');
+        setPendingDraftRestore(savedDraft);
+        dispatchSync({ type: 'loadedLocally' });
         return;
       }
 
       // Fallback: Use initial data
-      setLoadingState('loaded');
+      dispatchSync({ type: 'loadedLocally' });
     };
 
-    loadResumeData();
+    void loadResumeData();
 
     return () => {
       cancelled = true;
     };
   }, [
+    applySavedSettings,
+    dispatchAttachment,
+    dispatchSync,
     improvedData?.data?.job_id,
     improvedData?.data?.resume_id,
     improvedPreview,
@@ -520,57 +744,73 @@ const ResumeBuilderContent = () => {
     resumeId,
   ]);
 
-  // Fetch job description when we have a tailored resume
   useEffect(() => {
-    let cancelled = false;
-
-    const loadJobDescription = async () => {
-      if (isTailoredResume && resumeId) {
-        setJobDescription(null);
-        setJobContextStatus('loading');
-        try {
-          const data = await fetchJobDescription(resumeId);
-          if (!cancelled) {
-            setJobDescription(data.content);
-            setJobContextStatus('available');
-          }
-        } catch (err) {
-          // JD might not be available for older resumes
-          if (!cancelled) {
-            console.warn('Could not fetch job description:', err);
-            setJobDescription(null);
-            setJobContextStatus('missing');
-          }
-        }
-      } else {
-        // Clear job description when switching to non-tailored resume
-        setJobDescription(null);
-        setJobContextStatus('idle');
-      }
-    };
-
-    loadJobDescription();
-    return () => {
-      cancelled = true;
-    };
-  }, [isTailoredResume, resumeId]);
+    // Scheduling navigation cannot acknowledge that the created resume opened.
+    // This identity-keyed builder retires recovery only after its validated
+    // server baseline is available; failed or abandoned loads retain it.
+    if (resumeId && loadingState === 'loaded') clearResumeWizardCompletion(resumeId);
+  }, [resumeId, loadingState]);
 
   const handleUpdate = useCallback(
     (newData: ResumeData) => {
-      editVersionRef.current += 1;
-      unsyncedSinceRef.current ??= Date.now();
+      dispatchSync({ type: 'edited', now: Date.now() });
       setResumeData(newData);
-      setHasUnsavedChanges(true);
-      setAutoSaveError(null);
       // Auto-save draft to localStorage
-      writeStoredResumeDraft(resumeId, newData);
+      setHasCurrentLocalDraft(writeStoredResumeDraft(resumeId, newData));
     },
-    [resumeId]
+    [dispatchSync, resumeId]
   );
 
-  const handleSettingsChange = useCallback((newSettings: TemplateSettings) => {
-    setTemplateSettings(newSettings);
-  }, []);
+  useEffect(() => {
+    lastSavedDataRef.current = lastSavedData;
+  }, [lastSavedData]);
+
+  /**
+   * Agent mode, before a resume save: the agent's version if it saved the resume
+   * since this editor last loaded or saved it. The periodic check can miss that
+   * window (autosave runs sooner), and saving then would silently replace the
+   * agent's work. Returns null when the server copy is the editor's own, when a
+   * save of ours is in flight (the difference is then most likely ours), or when
+   * the server cannot be read (saving proceeds as before).
+   */
+  const findAgentConflict = useCallback(
+    async (part: AgentPart): Promise<ServerResume | null> => {
+      if (!agentMode || !resumeId || ownWritesRef.current.pending > 0) return null;
+      try {
+        const data = await fetchResume(resumeId);
+        const { coverLetter, outreach } = attachmentsRef.current;
+        const changed =
+          part === 'resume'
+            ? isResumeDataShape(data.processed_resume) &&
+              !isSameResumeData(data.processed_resume, lastSavedDataRef.current)
+            : part === 'coverLetter'
+              ? (data.cover_letter ?? '') !== coverLetter.baseline
+              : (data.outreach_message ?? '') !== outreach.baseline;
+        if (!changed || agentVersionOf(data) === dismissedAgentVersionRef.current) return null;
+        return data;
+      } catch (error) {
+        console.warn('Could not check for agent changes before saving:', error);
+        return null;
+      }
+    },
+    [agentMode, resumeId]
+  );
+
+  /**
+   * Whether saving `part` now is safe. While the user has not chosen between
+   * their edits and the agent's version, or when the agent has just saved this
+   * part, it shows the banner (and, with `notify`, says why) and returns false.
+   */
+  const agentAllowsSave = useCallback(
+    async (part: AgentPart, notify: boolean): Promise<boolean> => {
+      const agentVersion = agentUpdate ?? (await findAgentConflict(part));
+      if (!agentVersion) return true;
+      setAgentUpdate(agentVersion);
+      if (notify) showNotification(t('builder.agentUpdate.chooseFirst'), 'warning');
+      return false;
+    },
+    [agentUpdate, findAgentConflict, showNotification, t]
+  );
 
   const queueResumeSave = useCallback(
     (editorData: ResumeData) => {
@@ -579,11 +819,19 @@ const ResumeBuilderContent = () => {
       }
 
       const canonicalPayload = normalizeResumeForSave(editorData);
-      const runSave = resumeSaveQueueRef.current
-        .catch(() => {
-          // Keep the queue alive after a failed save so the next edit can still persist.
-        })
-        .then(() => updateResume(resumeId, canonicalPayload));
+      const runSave = trackOwnWrite(
+        ownWritesRef,
+        resumeSaveQueueRef.current
+          .catch(() => {
+            // Keep the queue alive after a failed save so the next edit can still persist.
+          })
+          .then(() => {
+            if (!documentIsActiveRef.current) {
+              throw new DOMException('Editor closed', 'AbortError');
+            }
+            return updateResume(resumeId, canonicalPayload);
+          })
+      );
 
       resumeSaveQueueRef.current = runSave.then(
         () => undefined,
@@ -606,53 +854,54 @@ const ResumeBuilderContent = () => {
       isSaving ||
       isAutoSaving ||
       autoSaveError ||
-      regenerateWizard.step !== 'idle'
+      regenerateWizard.step !== 'idle' ||
+      // The user has not chosen between their edits and the agent's version.
+      agentUpdate
     ) {
       return;
     }
 
-    const versionAtSchedule = editVersionRef.current;
+    const versionAtSchedule = syncRef.current.editVersion;
     const editorSnapshot = resumeData;
-    const elapsedSinceStreakStart = unsyncedSinceRef.current
-      ? Date.now() - unsyncedSinceRef.current
-      : 0;
-    const saveDelay = Math.max(
-      RESUME_AUTOSAVE_MIN_DELAY_MS,
-      Math.min(RESUME_AUTOSAVE_DEBOUNCE_MS, RESUME_AUTOSAVE_MAX_WAIT_MS - elapsedSinceStreakStart)
-    );
+    const { unsyncedSince } = syncRef.current;
+    const saveDelay = nextSaveDelay(unsyncedSince ? Date.now() - unsyncedSince : 0);
     const timerId = window.setTimeout(async () => {
-      setIsAutoSaving(true);
-      // Restart the max-wait window on EVERY attempt, not only on attempts
-      // whose version check happens to match. Otherwise a single edit landing
-      // mid-flight leaves this marker set forever, the computed delay pins to
-      // its floor, and every subsequent keystroke schedules another PATCH.
-      unsyncedSinceRef.current = Date.now();
+      dispatchSync({ type: 'autoSaveStarted', now: Date.now() });
       try {
+        const agentVersion = await findAgentConflict('resume');
+        if (agentVersion) {
+          // Ask the user instead; autosave stays paused until they choose.
+          setAgentUpdate(agentVersion);
+          return;
+        }
         const { response, canonicalPayload } = await queueResumeSave(editorSnapshot);
+        if (!documentIsActiveRef.current) return;
+        const next = dispatchSync({ type: 'autoSaveSucceeded', version: versionAtSchedule });
         // Prefer the server's copy: it may rewrite the payload (e.g. aligning
         // descriptionStyles), and comparing a stale client payload against the
         // server state would surface a spurious draft-recovery prompt on reload.
         setLastSavedData((response?.processed_resume as ResumeData) ?? canonicalPayload);
         setLastAutoSavedAt(Date.now());
-        setAutoSaveError(null);
 
-        if (editVersionRef.current === versionAtSchedule) {
-          setHasUnsavedChanges(false);
-          syncedVersionRef.current = versionAtSchedule;
-          unsyncedSinceRef.current = null;
+        if (next.editVersion === versionAtSchedule) {
           clearStoredResumeDraft(resumeId);
+          setHasCurrentLocalDraft(false);
         }
       } catch (error) {
+        if (!documentIsActiveRef.current) return;
         console.error('Failed to auto-save resume:', error);
-        setAutoSaveError(t('builder.alerts.autoSaveFailed'));
+        dispatchSync({ type: 'saveFailed' });
       } finally {
-        setIsAutoSaving(false);
+        if (documentIsActiveRef.current) dispatchSync({ type: 'saveSettled', kind: 'auto' });
       }
     }, saveDelay);
 
     return () => window.clearTimeout(timerId);
   }, [
+    agentUpdate,
     autoSaveError,
+    dispatchSync,
+    findAgentConflict,
     hasUnsavedChanges,
     isAutoSaving,
     isSaving,
@@ -661,7 +910,6 @@ const ResumeBuilderContent = () => {
     regenerateWizard.step,
     resumeData,
     resumeId,
-    t,
   ]);
 
   const flushResumeChanges = useCallback(
@@ -679,39 +927,44 @@ const ResumeBuilderContent = () => {
       }
 
       try {
-        setIsSaving(true);
-        const versionAtFlush = editVersionRef.current;
+        dispatchSync({ type: 'manualSaveStarted' });
+        // Capture the text and its edit number before any wait, so edits typed
+        // meanwhile stay unsaved (and autosave picks them up) instead of being
+        // marked saved.
+        const versionAtFlush = syncRef.current.editVersion;
         const editorSnapshot = resumeData;
+        // Agent mode: never save over the agent's version before the user has
+        // chosen between it and their edits (Download, Back and Save all land here).
+        if (!(await agentAllowsSave('resume', showErrorDialog))) return false;
         const { response, canonicalPayload } = await queueResumeSave(editorSnapshot);
+        if (!documentIsActiveRef.current) return false;
+        const next = dispatchSync({ type: 'manualSaveSucceeded', version: versionAtFlush });
         setLastSavedData((response?.processed_resume as ResumeData) ?? canonicalPayload);
-        setAutoSaveError(null);
 
-        // Compare against syncedVersionRef, not a zeroed counter: an autosave
-        // completing ahead of this queued save used to reset the baseline and
-        // make a successful PATCH look like a failure to the caller.
-        syncedVersionRef.current = Math.max(syncedVersionRef.current, versionAtFlush);
-        if (editVersionRef.current === syncedVersionRef.current) {
-          setHasUnsavedChanges(false);
-          unsyncedSinceRef.current = null;
+        if (next.editVersion === next.syncedVersion) {
           setLastAutoSavedAt(Date.now());
           clearStoredResumeDraft(resumeId);
+          setHasCurrentLocalDraft(false);
           return true;
         }
 
         return false;
       } catch (error) {
+        if (!documentIsActiveRef.current) return false;
         console.error('Failed to save resume:', error);
-        setAutoSaveError(t('builder.alerts.autoSaveFailed'));
+        dispatchSync({ type: 'saveFailed' });
         if (showErrorDialog) {
           showNotification(t('builder.alerts.saveFailed'), 'danger');
         }
         return false;
       } finally {
-        setIsSaving(false);
+        if (documentIsActiveRef.current) dispatchSync({ type: 'saveSettled', kind: 'manual' });
       }
     },
     [
+      agentAllowsSave,
       autoSaveError,
+      dispatchSync,
       hasUnsavedChanges,
       loadingState,
       queueResumeSave,
@@ -722,6 +975,17 @@ const ResumeBuilderContent = () => {
     ]
   );
 
+  // A pressed Save is disabled while it saves; Chrome then drops its focus, and a
+  // focused button left disabled can't be used. When the save ends, focus goes back
+  // to Save if there is still something to save (a failed save), else on to Download.
+  useEffect(() => {
+    if (isSaving || !savePressed.current) return;
+    savePressed.current = false;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== saveButtonRef.current) return;
+    (canSave ? saveButtonRef : downloadButtonRef).current?.focus();
+  }, [isSaving, canSave]);
+
   const handleSave = async () => {
     if (!resumeId) {
       showNotification(t('builder.alerts.saveNotAvailable'), 'warning');
@@ -731,43 +995,42 @@ const ResumeBuilderContent = () => {
   };
 
   const handleReset = () => {
-    const saveInFlight = isSaving || isAutoSaving;
+    const saveInFlight = syncRef.current.autoSaving || syncRef.current.manualSaving;
+    dispatchSync({ type: 'reset', now: Date.now() });
     setResumeData(lastSavedData);
 
-    // Bump the version so any save already in flight cannot claim the reset
-    // state as synced when it lands — its captured baseline is now stale.
-    editVersionRef.current += 1;
-
     if (saveInFlight) {
-      // That in-flight PATCH is carrying the edits we just discarded, so the
-      // server is about to hold content the editor no longer shows. Stay dirty
-      // and let autosave push the reset state, converging the two. Marking this
-      // clean is what left the discarded text on the server silently.
-      setHasUnsavedChanges(true);
-      unsyncedSinceRef.current = Date.now();
-      writeStoredResumeDraft(resumeId, lastSavedData);
+      // That save carries the discarded edits, so the resume stays unsaved
+      // (resumeSync) and the draft keeps the reset copy until autosave sends it.
+      setHasCurrentLocalDraft(writeStoredResumeDraft(resumeId, lastSavedData));
     } else {
-      setHasUnsavedChanges(false);
-      syncedVersionRef.current = editVersionRef.current;
-      unsyncedSinceRef.current = null;
       clearStoredResumeDraft(resumeId);
+      setHasCurrentLocalDraft(false);
     }
-
-    setAutoSaveError(null);
   };
 
   const handleRestoreLocalDraft = () => {
     if (!pendingDraftRestore) return;
-    editVersionRef.current += 1;
-    unsyncedSinceRef.current = Date.now();
+    dispatchSync({ type: 'draftRestored', now: Date.now() });
     setResumeData(pendingDraftRestore.data);
-    setHasUnsavedChanges(true);
-    setAutoSaveError(null);
-    writeStoredResumeDraft(resumeId, pendingDraftRestore.data);
-    if (pendingDraftRestore.storageKey !== getResumeDraftStorageKey(resumeId)) {
+    const didWriteScopedDraft = writeStoredResumeDraft(resumeId, pendingDraftRestore.data);
+    setHasCurrentLocalDraft(
+      didWriteScopedDraft ||
+        JSON.stringify(readStoredResumeDraft(resumeId)?.data) ===
+          JSON.stringify(pendingDraftRestore.data)
+    );
+    if (
+      didWriteScopedDraft &&
+      pendingDraftRestore.storageKey !== getResumeDraftStorageKey(resumeId)
+    ) {
       clearResumeDraftStorageKey(pendingDraftRestore.storageKey);
     }
     setPendingDraftRestore(null);
+  };
+
+  const handleRestorePendingDrafts = () => {
+    handleRestoreLocalDraft();
+    handleRestoreAttachmentDraft();
   };
 
   const handleKeepServerDraft = () => {
@@ -777,6 +1040,162 @@ const ResumeBuilderContent = () => {
       clearStoredResumeDraft(resumeId);
     }
     setPendingDraftRestore(null);
+    setHasCurrentLocalDraft(false);
+    if (resumeId && pendingAttachmentDraftRestore) {
+      clearAttachmentDraft(resumeId);
+    }
+    setPendingAttachmentDraftRestore(null);
+    setHasCurrentAttachmentDraft(false);
+  };
+
+  /** Keep the browser draft of both attachments in step with the store. */
+  const persistAttachmentDraft = () => {
+    if (!resumeId) return;
+    const { coverLetter, outreach } = attachmentsRef.current;
+    if (coverLetter.value === coverLetter.baseline && outreach.value === outreach.baseline) {
+      clearAttachmentDraft(resumeId);
+      setHasCurrentAttachmentDraft(false);
+      return;
+    }
+    const didWrite = writeAttachmentDraft(resumeId, coverLetter.value, outreach.value);
+    const existing = didWrite ? null : readAttachmentDraft(resumeId);
+    setHasCurrentAttachmentDraft(
+      didWrite ||
+        Boolean(
+          existing &&
+          existing.coverLetter === coverLetter.value &&
+          existing.outreachMessage === outreach.value
+        )
+    );
+  };
+
+  const handleAttachmentChange = (part: AttachmentPart, value: string) => {
+    dispatchAttachment(part, { type: 'changed', value });
+    persistAttachmentDraft();
+  };
+
+  const handleRestoreAttachmentDraft = () => {
+    if (!pendingAttachmentDraftRestore) return;
+    dispatchAttachment('coverLetter', {
+      type: 'draftRestored',
+      value: pendingAttachmentDraftRestore.coverLetter,
+    });
+    dispatchAttachment('outreach', {
+      type: 'draftRestored',
+      value: pendingAttachmentDraftRestore.outreachMessage,
+    });
+    persistAttachmentDraft();
+    setPendingAttachmentDraftRestore(null);
+  };
+
+  // Agent mode: the parts of the server copy that differ from what this editor
+  // last loaded or saved, i.e. what the user's coding agent changed.
+  const agentChanges = (data: ServerResume) => {
+    const serverResume = isResumeDataShape(data.processed_resume) ? data.processed_resume : null;
+    const coverLetter = data.cover_letter ?? '';
+    const outreachMessage = data.outreach_message ?? '';
+    const baselines = attachmentsRef.current;
+    return {
+      serverResume,
+      coverLetter,
+      outreachMessage,
+      resume: Boolean(serverResume && !isSameResumeData(serverResume, lastSavedData)),
+      coverLetterChanged: coverLetter !== baselines.coverLetter.baseline,
+      outreachChanged: outreachMessage !== baselines.outreach.baseline,
+      title: (data.title ?? null) !== resumeTitle,
+    };
+  };
+
+  /**
+   * Show the agent's version of each part it changed, replacing any unsaved
+   * edits to that part. Parts the agent did not change keep the user's edits.
+   */
+  const applyAgentVersion = (data: ServerResume) => {
+    const changes = agentChanges(data);
+    dispatchSync({ type: 'agentApplied', resume: Boolean(changes.serverResume && changes.resume) });
+    if (changes.serverResume && changes.resume) {
+      setResumeFormKey((key) => key + 1);
+      setResumeData(changes.serverResume);
+      setLastSavedData(changes.serverResume);
+      clearStoredResumeDraft(resumeId);
+      setHasCurrentLocalDraft(false);
+    }
+    if (changes.coverLetterChanged) {
+      dispatchAttachment('coverLetter', { type: 'agentApplied', content: changes.coverLetter });
+    }
+    if (changes.outreachChanged) {
+      dispatchAttachment('outreach', { type: 'agentApplied', content: changes.outreachMessage });
+    }
+    persistAttachmentDraft();
+    if (changes.title) setResumeTitle(data.title ?? null);
+    setAgentUpdate(null);
+    setAgentAppliedAt(Date.now());
+  };
+
+  const checkForAgentChanges = async () => {
+    if (
+      !resumeId ||
+      loadingState !== 'loaded' ||
+      agentCheckRunningRef.current ||
+      ownWritesRef.current.pending > 0 ||
+      isSaving ||
+      isAutoSaving ||
+      regenerateWizard.step !== 'idle' ||
+      pendingDraftRestore ||
+      pendingAttachmentDraftRestore
+    ) {
+      return;
+    }
+    const before = [
+      ownWritesRef.current.epoch,
+      syncRef.current.editVersion,
+      attachmentsRef.current.coverLetter.editVersion,
+      attachmentsRef.current.outreach.editVersion,
+    ].join();
+    agentCheckRunningRef.current = true;
+    try {
+      const data = await fetchResume(resumeId);
+      const after = [
+        ownWritesRef.current.epoch,
+        syncRef.current.editVersion,
+        attachmentsRef.current.coverLetter.editVersion,
+        attachmentsRef.current.outreach.editVersion,
+      ].join();
+      // An edit or save happened meanwhile: this state no longer matches the server read.
+      if (!documentIsActiveRef.current || ownWritesRef.current.pending > 0 || after !== before) {
+        return;
+      }
+      const changes = agentChanges(data);
+      if (
+        !changes.resume &&
+        !changes.coverLetterChanged &&
+        !changes.outreachChanged &&
+        !changes.title
+      ) {
+        if (agentUpdate) setAgentUpdate(null);
+        return;
+      }
+      if (agentVersionOf(data) === dismissedAgentVersionRef.current) return;
+      const conflict =
+        (changes.resume && hasUnsavedChanges) ||
+        (changes.coverLetterChanged && hasUnsavedCoverLetter) ||
+        (changes.outreachChanged && hasUnsavedOutreach);
+      if (conflict) setAgentUpdate(data);
+      else applyAgentVersion(data);
+    } catch (error) {
+      console.warn('Could not check for agent changes:', error);
+    } finally {
+      agentCheckRunningRef.current = false;
+    }
+  };
+
+  useAgentRefresh(agentMode && loadingState === 'loaded', () => checkForAgentChanges());
+
+  const handleKeepMyEdits = () => {
+    if (!agentUpdate) return;
+    // Autosave resumes and replaces the agent's version with these edits.
+    dismissedAgentVersionRef.current = agentVersionOf(agentUpdate);
+    setAgentUpdate(null);
   };
 
   const getCompanyFromTitle = (title: string | null | undefined): string | null => {
@@ -786,8 +1205,9 @@ const ResumeBuilderContent = () => {
   };
 
   const handleBackToDashboard = async () => {
-    const didSave = await flushResumeChanges(true);
-    if (didSave) {
+    const resumeDidSave = await flushResumeChanges(true);
+    const attachmentsDidSave = await flushAttachmentChanges();
+    if (resumeDidSave && attachmentsDidSave) {
       router.push('/dashboard');
     } else {
       setShowLeaveWithLocalDraftDialog(true);
@@ -802,7 +1222,8 @@ const ResumeBuilderContent = () => {
   const handleStartRegenerate = async () => {
     const didSave = await flushResumeChanges(true);
     if (didSave) {
-      regenerateWizard.startRegenerate();
+      if (agentMode) setAgentTask('regenerate');
+      else regenerateWizard.startRegenerate();
     }
   };
 
@@ -822,7 +1243,7 @@ const ResumeBuilderContent = () => {
       const userName = resumeData.personalInfo?.name?.trim() || null;
       const filename = buildResumeFilename(userName, company, resumeId, 'resume');
       downloadBlobAsFile(blob, filename);
-      showNotification(t('builder.alerts.downloadSuccess'), 'success');
+      toast.success(t('builder.alerts.downloadSuccess'));
     } catch (error) {
       console.error('Failed to download resume:', error);
       if (error instanceof TypeError && error.message.includes('Failed to fetch')) {
@@ -843,19 +1264,88 @@ const ResumeBuilderContent = () => {
     }
   };
 
-  // Cover letter handlers
-  const handleSaveCoverLetter = async () => {
-    if (!resumeId) return;
+  // Attachment handlers (cover letter and outreach message)
+  const queueAttachmentWrite = <T,>(part: AttachmentPart, action: () => Promise<T>): Promise<T> => {
+    const queues = attachmentQueuesRef.current;
+    const operation = trackOwnWrite(
+      ownWritesRef,
+      queues[part].then(() => {
+        if (!documentIsActiveRef.current) throw new DOMException('Editor closed', 'AbortError');
+        return action();
+      })
+    );
+    queues[part] = operation.then(
+      () => undefined,
+      () => undefined
+    );
+    return operation;
+  };
+
+  const saveAttachment = async (
+    part: AttachmentPart,
+    showSuccess = true,
+    showFailure = true
+  ): Promise<boolean> => {
+    if (!resumeId || loadingState !== 'loaded') return false;
+    const activeResumeId = resumeId;
+    const { save, logName, saveSuccess, saveFailed } = ATTACHMENT_PARTS[part];
     try {
-      setIsCoverLetterSaving(true);
-      await updateCoverLetter(resumeId, coverLetter);
-      showNotification(t('builder.alerts.coverLetterSaveSuccess'), 'success');
+      dispatchAttachment(part, { type: 'saveStarted' });
+      if (!(await agentAllowsSave(part, showFailure))) return false;
+      // A prior generation or newer edit can replace the value while this save waits.
+      const savedContent = await queueAttachmentWrite(part, async () => {
+        const { value } = attachmentsRef.current[part];
+        await save(activeResumeId, value);
+        return value;
+      });
+      if (!documentIsActiveRef.current) return false;
+      dispatchAttachment(part, { type: 'saveSucceeded', content: savedContent });
+      persistAttachmentDraft();
+      if (showSuccess) {
+        showNotification(t(saveSuccess), 'success');
+      }
+      return true;
     } catch (error) {
-      console.error('Failed to save cover letter:', error);
-      showNotification(t('builder.alerts.coverLetterSaveFailed'), 'danger');
+      if (!documentIsActiveRef.current) return false;
+      console.error(`Failed to save ${logName}:`, error);
+      persistAttachmentDraft();
+      if (showFailure) {
+        showNotification(t(saveFailed), 'danger');
+      }
+      return false;
     } finally {
-      setIsCoverLetterSaving(false);
+      if (documentIsActiveRef.current) dispatchAttachment(part, { type: 'saveSettled' });
     }
+  };
+
+  const flushCoverLetterForExport = async (showFailure = true): Promise<boolean> => {
+    while (documentIsActiveRef.current) {
+      await attachmentQueuesRef.current.coverLetter;
+      if (!documentIsActiveRef.current) return false;
+      const { value, baseline } = attachmentsRef.current.coverLetter;
+      if (value === baseline) {
+        return true;
+      }
+      if (!(await saveAttachment('coverLetter', false, showFailure))) {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const flushAttachmentChanges = async (): Promise<boolean> => {
+    while (documentIsActiveRef.current) {
+      if (!(await flushCoverLetterForExport(false))) return false;
+      await attachmentQueuesRef.current.outreach;
+      if (!documentIsActiveRef.current) return false;
+      const { coverLetter, outreach } = attachmentsRef.current;
+      if (outreach.value !== outreach.baseline) {
+        if (!(await saveAttachment('outreach', false, false))) return false;
+        continue;
+      }
+      if (coverLetter.value === coverLetter.baseline) return true;
+    }
+    return false;
   };
 
   const handleDownloadCoverLetter = async () => {
@@ -869,6 +1359,9 @@ const ResumeBuilderContent = () => {
     }
     try {
       setIsDownloading(true);
+      if (!(await flushCoverLetterForExport())) {
+        return;
+      }
       const blob = await downloadCoverLetterPdf(resumeId, templateSettings.pageSize, uiLanguage);
       const company = getCompanyFromTitle(resumeTitle);
       const userName = resumeData.personalInfo?.name?.trim() || null;
@@ -894,92 +1387,52 @@ const ResumeBuilderContent = () => {
     }
   };
 
-  // Outreach handlers
-  const handleSaveOutreach = async () => {
-    if (!resumeId) return;
-    try {
-      setIsOutreachSaving(true);
-      await updateOutreachMessage(resumeId, outreachMessage);
-      showNotification(t('builder.alerts.outreachSaveSuccess'), 'success');
-    } catch (error) {
-      console.error('Failed to save outreach message:', error);
-      showNotification(t('builder.alerts.outreachSaveFailed'), 'danger');
-    } finally {
-      setIsOutreachSaving(false);
-    }
-  };
-
-  const handleCopyOutreach = async () => {
-    try {
-      await navigator.clipboard.writeText(outreachMessage);
-      setIsCopied(true);
-      setTimeout(() => setIsCopied(false), 2000);
-    } catch (error) {
-      console.error('Failed to copy:', error);
-    }
-  };
-
   // On-demand generation handlers
-  const doGenerateCoverLetter = async () => {
-    if (!resumeId) return;
-    setIsGeneratingCoverLetter(true);
+  const doGenerateAttachment = async (part: AttachmentPart) => {
+    if (!resumeId || loadingState !== 'loaded') return;
+    const activeResumeId = resumeId;
+    const { generate, logName, generateFailed } = ATTACHMENT_PARTS[part];
+    const startingEditVersion = attachmentsRef.current[part].editVersion;
+    setGenerating((current) => ({ ...current, [part]: true }));
     setShowRegenerateDialog(null);
     try {
-      const content = await generateCoverLetter(resumeId);
-      setCoverLetter(content);
+      const content = await queueAttachmentWrite(part, () => generate(activeResumeId));
+      if (!documentIsActiveRef.current) return;
+      dispatchAttachment(part, {
+        type: 'generated',
+        content,
+        startVersion: startingEditVersion,
+      });
+      persistAttachmentDraft();
     } catch (error) {
-      console.error('Failed to generate cover letter:', error);
+      if (!documentIsActiveRef.current) return;
+      console.error(`Failed to generate ${logName}:`, error);
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      showNotification(
-        t('builder.alerts.coverLetterGenerateFailed', { error: errorMessage }),
-        'danger'
-      );
+      showNotification(t(generateFailed, { error: errorMessage }), 'danger');
     } finally {
-      setIsGeneratingCoverLetter(false);
+      if (documentIsActiveRef.current) setGenerating((current) => ({ ...current, [part]: false }));
     }
   };
 
-  const handleGenerateCoverLetter = () => {
-    if (!resumeId) return;
-    // If content exists, show confirmation dialog
-    if (coverLetter) {
-      setShowRegenerateDialog('cover-letter');
+  const handleGenerateAttachment = (part: AttachmentPart) => {
+    if (!resumeId || loadingState !== 'loaded') return;
+    if (agentMode) {
+      setAgentTask(part);
       return;
     }
-    doGenerateCoverLetter();
-  };
-
-  const doGenerateOutreach = async () => {
-    if (!resumeId) return;
-    setIsGeneratingOutreach(true);
-    setShowRegenerateDialog(null);
-    try {
-      const content = await generateOutreachMessage(resumeId);
-      setOutreachMessage(content);
-    } catch (error) {
-      console.error('Failed to generate outreach message:', error);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      showNotification(
-        t('builder.alerts.outreachGenerateFailed', { error: errorMessage }),
-        'danger'
-      );
-    } finally {
-      setIsGeneratingOutreach(false);
-    }
-  };
-
-  const handleGenerateOutreach = () => {
-    if (!resumeId) return;
     // If content exists, show confirmation dialog
-    if (outreachMessage) {
-      setShowRegenerateDialog('outreach');
+    if (attachments[part].value) {
+      setShowRegenerateDialog(ATTACHMENT_PARTS[part].regenerateDialog);
       return;
     }
-    doGenerateOutreach();
+    void doGenerateAttachment(part);
   };
 
   const canGenerateInterviewPrep =
-    Boolean(resumeId) && isTailoredResume && jobContextStatus === 'available';
+    Boolean(resumeId) &&
+    loadingState === 'loaded' &&
+    isTailoredResume &&
+    jobContextStatus === 'available';
 
   const interviewPrepUnavailableMessage = !resumeId
     ? t('interviewPrep.saveRequiredDescription')
@@ -991,13 +1444,18 @@ const ResumeBuilderContent = () => {
 
   const doGenerateInterviewPrep = async () => {
     if (!canGenerateInterviewPrep || !resumeId) return;
+    const activeResumeId = resumeId;
     setIsGeneratingInterviewPrep(true);
     setInterviewPrepError(null);
     setShowRegenerateDialog(null);
     try {
-      const content = await generateInterviewPrep(resumeId);
+      const content = await generateInterviewPrep(activeResumeId);
+      if (!documentIsActiveRef.current) return;
+      // New questions: the old practised marks and notes no longer apply.
+      clearInterviewPractice(activeResumeId);
       setInterviewPrep(content);
     } catch (error) {
+      if (!documentIsActiveRef.current) return;
       console.error('Failed to generate interview preparation:', error);
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       setInterviewPrepError(
@@ -1008,17 +1466,21 @@ const ResumeBuilderContent = () => {
         'danger'
       );
     } finally {
-      setIsGeneratingInterviewPrep(false);
+      if (documentIsActiveRef.current) setIsGeneratingInterviewPrep(false);
     }
   };
 
   const handleGenerateInterviewPrep = () => {
     if (!canGenerateInterviewPrep) return;
+    if (agentMode) {
+      setAgentTask('interviewPrep');
+      return;
+    }
     if (interviewPrep) {
       setShowRegenerateDialog('interview-prep');
       return;
     }
-    doGenerateInterviewPrep();
+    void doGenerateInterviewPrep();
   };
 
   const regenerateDialogContentTitle =
@@ -1037,465 +1499,601 @@ const ResumeBuilderContent = () => {
 
   const handleConfirmRegenerate = () => {
     if (showRegenerateDialog === 'cover-letter') {
-      doGenerateCoverLetter();
+      void doGenerateAttachment('coverLetter');
     } else if (showRegenerateDialog === 'outreach') {
-      doGenerateOutreach();
+      void doGenerateAttachment('outreach');
     } else if (showRegenerateDialog === 'interview-prep') {
-      doGenerateInterviewPrep();
+      void doGenerateInterviewPrep();
     }
   };
 
   const resumeSaveStatus = (() => {
     if (isSaving || isAutoSaving) {
-      return { label: t('builder.autoSave.saving'), tone: 'blue' as const };
+      return { label: t('builder.autoSave.saving'), tone: 'active' as const };
     }
     if (autoSaveError) {
-      return { label: autoSaveError, tone: 'red' as const };
+      return { label: autoSaveError, tone: 'error' as const };
+    }
+    if (formattingSaveFailed) {
+      return { label: t('builder.alerts.formattingSaveFailed'), tone: 'error' as const };
     }
     if (hasUnsavedChanges) {
-      return { label: t('builder.autoSave.localDraft'), tone: 'amber' as const };
+      return hasCurrentLocalDraft
+        ? { label: t('builder.autoSave.localDraft'), tone: 'warning' as const }
+        : { label: t('builder.autoSave.localDraftUnavailable'), tone: 'error' as const };
+    }
+    if (agentAppliedAt && agentAppliedAt > (lastAutoSavedAt ?? 0)) {
+      return { label: t('builder.agentUpdate.applied'), tone: 'ready' as const };
     }
     if (resumeId && lastAutoSavedAt) {
-      return { label: t('builder.autoSave.saved'), tone: 'green' as const };
+      return { label: t('builder.autoSave.saved'), tone: 'ready' as const };
     }
     return null;
   })();
 
-  // Swiss tokens rather than raw Tailwind palette classes, matching the tone
-  // set used by StatCard in diff-preview-modal.tsx (L-09).
-  const resumeSaveStatusStyles = {
-    amber: 'border-warning bg-[#FFF7ED] text-warning',
-    blue: 'border-primary bg-[#EFF6FF] text-primary',
-    green: 'border-success bg-[#F0FDF4] text-success',
-    red: 'border-destructive bg-[#FEF2F2] text-destructive',
-  };
-  const ResumeSaveStatusIcon = resumeSaveStatus?.tone === 'green' ? Check : AlertTriangle;
+  const nothingYet = <EmptyState className="px-6" title={t('builder.panels.nothingYet')} />;
 
   return (
-    <div className="h-screen w-full bg-background flex justify-center items-center p-4 md:p-8">
+    <div className="h-screen w-full bg-canvas flex justify-center items-center p-2 md:p-4">
       {/* Main Container */}
-      <div className="w-full h-full max-w-[90%] md:max-w-[95%] xl:max-w-[1800px] border border-black bg-background shadow-sw-lg flex flex-col">
-        {/* Header Section */}
-        <div className="border-b border-black p-6 md:p-8 bg-background no-print">
-          {/* Top Row: Back button and Actions */}
-          <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6">
-            <div>
-              <Button variant="link" onClick={handleBackToDashboard} className="mb-2 -ml-1">
-                <ArrowLeft className="w-4 h-4" />
-                {t('nav.backToDashboard')}
-              </Button>
-              <h1 className="font-serif text-3xl md:text-5xl text-black tracking-tight leading-[0.95] uppercase">
-                {t('nav.builder')}
-              </h1>
-              <div className="mt-3 flex items-center gap-3">
-                <p className="text-sm font-mono text-blue-700 uppercase tracking-wide font-bold">
-                  {'// '}
-                  {resumeId ? t('builder.editMode') : t('builder.createAndPreview')}
-                </p>
-                {resumeSaveStatus && (
-                  <span
-                    className={`flex items-center gap-1 text-xs font-mono px-2 py-1 border ${resumeSaveStatusStyles[resumeSaveStatus.tone]}`}
-                  >
-                    <ResumeSaveStatusIcon className="w-3 h-3" />
-                    {resumeSaveStatus.label}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex gap-3 mt-4 md:mt-0">
-              {/* Resume tab actions */}
-              {activeTab === 'resume' && (
-                <>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={handleStartRegenerate}
-                    disabled={!resumeId || isSaving}
-                  >
-                    <Sparkles className="w-4 h-4" />
-                    {t('builder.regenerate.buttonLabel')}
-                  </Button>
-                  <Button
-                    variant="warning"
-                    size="sm"
-                    onClick={handleReset}
-                    disabled={!hasUnsavedChanges}
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    {t('common.reset')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    onClick={handleSave}
-                    disabled={!resumeId || isSaving || loadingState !== 'loaded'}
-                  >
-                    <Save className="w-4 h-4" />
-                    {isSaving
-                      ? t('common.saving')
-                      : autoSaveError
-                        ? t('builder.autoSave.retrySave')
-                        : hasUnsavedChanges
-                          ? t('builder.autoSave.saveNow')
-                          : t('builder.autoSave.savedButton')}
-                  </Button>
-                  <Button
-                    variant="success"
-                    size="sm"
-                    onClick={handleDownload}
-                    disabled={!resumeId || isDownloading}
-                  >
-                    <Download className="w-4 h-4" />
-                    {isDownloading ? t('common.generating') : t('common.download')}
-                  </Button>
-                </>
+      <div className="w-full h-full border border-ink bg-canvas shadow-sw-lg flex flex-col">
+        {/* Header: one compact toolbar row (owner F2, builder only) */}
+        <PageHeader className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-6 py-3 md:px-6 md:py-3 no-print lg:flex-nowrap">
+          {/* From lg one row: the title takes what the actions leave and truncates. */}
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 lg:flex-1 lg:flex-nowrap">
+            <Button
+              variant="outline"
+              size="icon-sm"
+              className="shrink-0"
+              onClick={handleBackToDashboard}
+              aria-label={t('nav.backToDashboard')}
+              title={t('nav.backToDashboard')}
+            >
+              <ArrowLeft aria-hidden="true" />
+            </Button>
+            {/* The document being edited, not the tool: its title, cut to one line. */}
+            <PageHeader.Title className="min-w-0 truncate text-nowrap text-xl leading-tight md:text-2xl">
+              <span title={resumeTitle || undefined}>{resumeTitle || t('nav.builder')}</span>
+            </PageHeader.Title>
+            <span role="status" className="shrink-0">
+              {resumeSaveStatus && (
+                <StatusIndicator tone={resumeSaveStatus.tone} live={false}>
+                  {resumeSaveStatus.label}
+                </StatusIndicator>
               )}
+            </span>
+          </div>
 
-              {/* Cover letter tab actions */}
-              {activeTab === 'cover-letter' && coverLetter && (
-                <>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={handleGenerateCoverLetter}
-                    disabled={isGeneratingCoverLetter}
-                  >
-                    {isGeneratingCoverLetter ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-4 h-4" />
-                    )}
-                    {t('coverLetter.regenerate')}
-                  </Button>
-                  <Button
-                    variant="success"
-                    size="sm"
-                    onClick={handleDownloadCoverLetter}
-                    disabled={!resumeId || isDownloading}
-                  >
-                    <Download className="w-4 h-4" />
-                    {isDownloading ? t('common.generating') : t('common.download')}
-                  </Button>
-                </>
-              )}
-
-              {/* Outreach tab actions */}
-              {activeTab === 'outreach' && outreachMessage && (
-                <>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={handleGenerateOutreach}
-                    disabled={isGeneratingOutreach}
-                  >
-                    {isGeneratingOutreach ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-4 h-4" />
-                    )}
-                    {t('outreach.regenerate')}
-                  </Button>
-                  <Button variant="success" size="sm" onClick={handleCopyOutreach}>
-                    {isCopied ? (
-                      <>
-                        <Check className="w-4 h-4" />
-                        {t('outreach.copied')}
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-4 h-4" />
-                        {t('outreach.copyToClipboard')}
-                      </>
-                    )}
-                  </Button>
-                </>
-              )}
-
-              {/* Interview prep tab actions */}
-              {activeTab === 'interview-prep' && interviewPrep && (
+          <div className="flex flex-wrap items-center gap-3 lg:shrink-0 lg:flex-nowrap">
+            {/* Resume tab actions */}
+            {activeTab === 'resume' && (
+              <>
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={handleGenerateInterviewPrep}
-                  disabled={!canGenerateInterviewPrep || isGeneratingInterviewPrep}
+                  onClick={handleStartRegenerate}
+                  disabled={!resumeId || isSaving}
                 >
-                  {isGeneratingInterviewPrep ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4 h-4" />
-                  )}
-                  {t('interviewPrep.regenerate')}
+                  {t('builder.regenerate.buttonLabel')}
                 </Button>
-              )}
-            </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleReset}
+                  disabled={!hasUnsavedChanges}
+                >
+                  <ArrowCounterClockwise aria-hidden="true" />
+                  {t('common.reset')}
+                </Button>
+                {/* Saved is a status beside the title, and Save, like Reset, is there to
+                    use only when there is something to save: it stays in place, so the
+                    toolbar's rows don't change while the user types. Download is the one
+                    primary. */}
+                <Button
+                  ref={saveButtonRef}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    savePressed.current = true;
+                    void handleSave();
+                  }}
+                  disabled={!resumeId || isSaving || loadingState !== 'loaded' || !canSave}
+                >
+                  <FloppyDisk aria-hidden="true" />
+                  {isSaving
+                    ? t('common.saving')
+                    : autoSaveError
+                      ? t('builder.autoSave.retrySave')
+                      : t('builder.autoSave.saveNow')}
+                </Button>
+                <Button
+                  ref={downloadButtonRef}
+                  size="sm"
+                  onClick={handleDownload}
+                  disabled={!resumeId || isDownloading}
+                >
+                  <DownloadSimple aria-hidden="true" />
+                  {isDownloading ? t('common.generating') : t('common.download')}
+                </Button>
+              </>
+            )}
+
+            {/* Cover letter tab actions */}
+            {activeTab === 'cover-letter' && coverLetter && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleGenerateAttachment('coverLetter')}
+                  disabled={generating.coverLetter}
+                >
+                  {generating.coverLetter && (
+                    <SpinnerGap aria-hidden="true" className="animate-spin" />
+                  )}
+                  {t('coverLetter.regenerate')}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleDownloadCoverLetter}
+                  disabled={!resumeId || isDownloading}
+                >
+                  <DownloadSimple aria-hidden="true" />
+                  {isDownloading ? t('common.generating') : t('common.download')}
+                </Button>
+              </>
+            )}
+
+            {/* Outreach tab actions (Copy lives in the editor) */}
+            {activeTab === 'outreach' && outreachMessage && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleGenerateAttachment('outreach')}
+                disabled={generating.outreach}
+              >
+                {generating.outreach && <SpinnerGap aria-hidden="true" className="animate-spin" />}
+                {t('outreach.regenerate')}
+              </Button>
+            )}
+
+            {/* Interview prep tab actions */}
+            {activeTab === 'interview-prep' && interviewPrep && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleGenerateInterviewPrep}
+                disabled={!canGenerateInterviewPrep || isGeneratingInterviewPrep}
+              >
+                {isGeneratingInterviewPrep && (
+                  <SpinnerGap aria-hidden="true" className="animate-spin" />
+                )}
+                {t('interviewPrep.regenerate')}
+              </Button>
+            )}
           </div>
-        </div>
+        </PageHeader>
+
+        {/* Agent mode: the agent saved a part the user is also editing. */}
+        {agentUpdate && (
+          <div className="border-b border-ink px-6 py-3 no-print">
+            <Alert tone="warning" title={t('builder.agentUpdate.conflictTitle')}>
+              <p>{t('builder.agentUpdate.conflictBody')}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => applyAgentVersion(agentUpdate)}>
+                  {t('builder.agentUpdate.useAgent')}
+                </Button>
+                <Button size="sm" variant="outline" onClick={handleKeepMyEdits}>
+                  {t('builder.agentUpdate.keepMine')}
+                </Button>
+              </div>
+            </Alert>
+          </div>
+        )}
 
         {/* Content Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 bg-black gap-[1px] flex-1 min-h-0">
-          {/* Left Panel: Editor */}
-          <div className="bg-background p-6 md:p-8 overflow-y-auto no-print">
-            <div className="max-w-3xl mx-auto space-y-6">
-              <div className="flex items-center gap-2 border-b-2 border-black pb-2">
-                <div className="w-3 h-3 bg-blue-700"></div>
-                <h2 className="font-mono text-lg font-bold uppercase tracking-wider">
-                  {activeTab === 'resume' && t('builder.leftPanel.editorPanel')}
-                  {activeTab === 'cover-letter' && t('builder.leftPanel.coverLetterEditor')}
-                  {activeTab === 'outreach' && t('builder.leftPanel.outreachEditor')}
-                  {activeTab === 'interview-prep' && t('builder.leftPanel.interviewPrep')}
-                  {activeTab === 'jd-match' && t('builder.leftPanel.jdMatchAnalysis')}
-                </h2>
+        <SplitPanes
+          handleLabel={t('builder.resizePanels')}
+          left={
+            /* Left panel: editor and generate controls */
+            <div ref={editorPaneRef} className="bg-canvas p-3 md:p-4 overflow-y-auto no-print">
+              <div className="max-w-3xl space-y-6">
+                <PanelHeader
+                  tone="input"
+                  titleId="builder-editor-heading"
+                  title={
+                    activeTab === 'resume'
+                      ? t('builder.leftPanel.editorPanel')
+                      : activeTab === 'cover-letter'
+                        ? t('builder.leftPanel.coverLetterEditor')
+                        : activeTab === 'outreach'
+                          ? t('builder.leftPanel.outreachEditor')
+                          : activeTab === 'interview-prep'
+                            ? t('builder.leftPanel.interviewPrep')
+                            : activeTab === 'jd-match'
+                              ? t('builder.leftPanel.jdMatchAnalysis')
+                              : activeTab === 'writing'
+                                ? t('builder.leftPanel.writing')
+                                : t('builder.leftPanel.atsCheck')
+                  }
+                >
+                  {activeTab === 'resume' && loadingState !== 'failed' && (
+                    <RetroTabs
+                      idPrefix="editor"
+                      aria-labelledby="builder-editor-heading"
+                      tabs={[
+                        { id: 'content', label: t('builder.leftPanel.contentView') },
+                        { id: 'design', label: t('builder.leftPanel.designView') },
+                      ]}
+                      activeTab={editorView}
+                      onTabChange={(id) => setEditorView(id as EditorView)}
+                    />
+                  )}
+                </PanelHeader>
+
+                {/* Resume Editor */}
+                {activeTab === 'resume' &&
+                  (loadingState === 'failed' ? (
+                    <Alert tone="error">{t('builder.alerts.loadFailed')}</Alert>
+                  ) : (
+                    <>
+                      {/* Content stays mounted behind Design, so a half-done edit survives. */}
+                      <div
+                        id="editor-panel-content"
+                        role="tabpanel"
+                        aria-labelledby="editor-tab-content"
+                        hidden={editorView !== 'content'}
+                      >
+                        <ResumeForm
+                          key={resumeFormKey}
+                          resumeData={resumeData}
+                          onUpdate={handleUpdate}
+                          photoField={
+                            resumeId && (
+                              <ResumePhotoField
+                                resumeId={resumeId}
+                                photo={photo}
+                                onChange={setPhoto}
+                              />
+                            )
+                          }
+                        />
+                      </div>
+                      {editorView === 'design' && (
+                        <div
+                          id="editor-panel-design"
+                          role="tabpanel"
+                          aria-labelledby="editor-tab-design"
+                        >
+                          <FormattingControls
+                            settings={templateSettings}
+                            onChange={handleSettingsChange}
+                          />
+                        </div>
+                      )}
+                    </>
+                  ))}
+
+                {/* Cover Letter Editor */}
+                {activeTab === 'cover-letter' &&
+                  (coverLetter ? (
+                    <CoverLetterEditor
+                      content={coverLetter}
+                      onChange={(value) => handleAttachmentChange('coverLetter', value)}
+                      onSave={() => void saveAttachment('coverLetter')}
+                      isSaving={isCoverLetterSaving}
+                    />
+                  ) : (
+                    <GeneratePrompt
+                      type="cover-letter"
+                      isGenerating={generating.coverLetter}
+                      onGenerate={() => handleGenerateAttachment('coverLetter')}
+                      isTailoredResume={isTailoredResume}
+                    />
+                  ))}
+
+                {/* Outreach Editor */}
+                {activeTab === 'outreach' &&
+                  (outreachMessage ? (
+                    <OutreachEditor
+                      content={outreachMessage}
+                      onChange={(value) => handleAttachmentChange('outreach', value)}
+                      onSave={() => void saveAttachment('outreach')}
+                      isSaving={isOutreachSaving}
+                    />
+                  ) : (
+                    <GeneratePrompt
+                      type="outreach"
+                      isGenerating={generating.outreach}
+                      onGenerate={() => handleGenerateAttachment('outreach')}
+                      isTailoredResume={isTailoredResume}
+                    />
+                  ))}
+
+                {/* Interview Prep: the brief here, practice on the right */}
+                {activeTab === 'interview-prep' &&
+                  (interviewPrep || canGenerateInterviewPrep ? (
+                    <InterviewBrief
+                      title={resumeTitle}
+                      keywords={jobKeywords}
+                      jobDescription={jobDescription}
+                      prep={interviewPrep}
+                    />
+                  ) : (
+                    <InterviewPrepView
+                      interviewPrep={null}
+                      isGenerating={isGeneratingInterviewPrep}
+                      error={interviewPrepError}
+                      onGenerate={handleGenerateInterviewPrep}
+                      isTailoredResume={isTailoredResume}
+                      canGenerate={canGenerateInterviewPrep}
+                      unavailableMessage={interviewPrepUnavailableMessage}
+                    />
+                  ))}
+
+                {/* JD Match Info Panel */}
+                {activeTab === 'jd-match' && (
+                  <div className="space-y-4">
+                    {resumeId && jobContextStatus === 'available' && (
+                      <AtsScorePanel
+                        key={resumeId}
+                        resumeId={resumeId}
+                        hasUnsavedChanges={hasUnsavedChanges}
+                        hasJobKeywords={jobKeywords !== null}
+                        template={templateSettings.template}
+                      />
+                    )}
+
+                    <div className="border-2 border-ink bg-white p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.jdMatch.aboutTitle')}
+                      </h3>
+                      <p className="text-sm text-ink-soft leading-relaxed">
+                        {t('builder.jdMatch.aboutDescription')}
+                      </p>
+                    </div>
+
+                    <div className="border-2 border-ink bg-canvas p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.jdMatch.highlightedKeywordsTitle')}
+                      </h3>
+                      <p className="text-sm text-ink-soft leading-relaxed">
+                        {(() => {
+                          const template = t(
+                            'builder.jdMatch.highlightedKeywordsDescriptionTemplate'
+                          );
+                          const parts = template.split('__COLOR__');
+                          if (parts.length < 2) return template;
+                          return (
+                            <>
+                              {parts[0]}
+                              <mark className="bg-highlight px-1">
+                                {t('builder.jdMatch.highlightColor')}
+                              </mark>
+                              {parts.slice(1).join('__COLOR__')}
+                            </>
+                          );
+                        })()}
+                      </p>
+                      {jobForcedKeywords.length > 0 && (
+                        <p className="mt-2 text-sm text-ink-soft leading-relaxed">
+                          <mark className="bg-primary px-1 text-white">
+                            {t('builder.jdMatch.forcedColor')}
+                          </mark>{' '}
+                          {t('builder.jdMatch.forcedLegend')}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="border-2 border-ink bg-white p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.jdMatch.tipsTitle')}
+                      </h3>
+                      <ul className="text-sm text-ink-soft space-y-1 list-disc list-inside">
+                        <li>{t('builder.jdMatch.tips.items.addMissingKeywords')}</li>
+                        <li>{t('builder.jdMatch.tips.items.focusTechnicalSkills')}</li>
+                        <li>{t('builder.jdMatch.tips.items.matchActionVerbs')}</li>
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                {/* Writing: score, Improve writing and its review */}
+                {activeTab === 'writing' && (
+                  <WritingPanel
+                    resumeData={resumeData}
+                    onApply={(data) => {
+                      handleUpdate(data);
+                      setResumeFormKey((key) => key + 1);
+                    }}
+                    agentMode={agentMode}
+                    onAgentPrompt={() => setAgentTask('improveWriting')}
+                  />
+                )}
+
+                {/* ATS Check Info Panel */}
+                {activeTab === 'ats-check' && (
+                  <div className="space-y-4">
+                    <div className="border-2 border-ink bg-white p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.atsCheck.aboutTitle')}
+                      </h3>
+                      <p className="text-sm text-ink-soft leading-relaxed">
+                        {t('builder.atsCheck.aboutDescription')}
+                      </p>
+                    </div>
+                    <div className="border-2 border-ink bg-canvas p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.atsCheck.roundTripTitle')}
+                      </h3>
+                      <p className="text-sm text-ink-soft leading-relaxed">
+                        {t('builder.atsCheck.roundTripDescription')}
+                      </p>
+                    </div>
+                    <div className="border-2 border-ink bg-white p-4">
+                      <h3 className="font-mono text-sm font-bold uppercase mb-2">
+                        {t('builder.atsCheck.tipsTitle')}
+                      </h3>
+                      <ul className="text-sm text-ink-soft space-y-1 list-disc list-inside">
+                        <li>{t('builder.atsCheck.tips.items.singleColumn')}</li>
+                        <li>{t('builder.atsCheck.tips.items.standardHeadings')}</li>
+                        <li>{t('builder.atsCheck.tips.items.contactInBody')}</li>
+                      </ul>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          }
+          right={
+            /* Right panel: output only */
+            <div className="bg-panel overflow-hidden flex flex-col no-print">
+              {/* Panel caption and tabs */}
+              <div className="px-3 pt-3 md:px-4 shrink-0 bg-panel">
+                <PanelHeader
+                  tone="output"
+                  title={t('builder.panels.preview')}
+                  titleId="builder-preview-heading"
+                />
+                <RetroTabs
+                  idPrefix="builder"
+                  aria-labelledby="builder-preview-heading"
+                  tabs={[
+                    { id: 'resume', label: t('builder.previewTabs.resume') },
+                    {
+                      id: 'cover-letter',
+                      label: t('builder.previewTabs.coverLetter'),
+                      disabled: !coverLetter,
+                    },
+                    {
+                      id: 'outreach',
+                      label: t('builder.previewTabs.outreach'),
+                      disabled: !outreachMessage,
+                    },
+                    // Documents, then a gap, then the checks run on them.
+                    {
+                      id: 'interview-prep',
+                      label: t('builder.previewTabs.interviewPrep'),
+                      disabled: !isTailoredResume,
+                      startsGroup: true,
+                    },
+                    {
+                      id: 'jd-match',
+                      label: t('builder.previewTabs.jdMatch'),
+                      disabled: !jobDescription,
+                    },
+                    {
+                      id: 'ats-check',
+                      label: t('builder.previewTabs.atsCheck'),
+                      disabled: !resumeId,
+                    },
+                    { id: 'writing', label: t('builder.previewTabs.writing') },
+                  ]}
+                  activeTab={activeTab}
+                  onTabChange={(id) => setActiveTab(id as TabId)}
+                />
               </div>
 
-              {/* Resume Editor */}
-              {activeTab === 'resume' &&
-                (loadingState === 'error' ? (
-                  <div
-                    role="alert"
-                    className="border border-destructive bg-[#FEF2F2] p-4 font-mono text-xs text-destructive"
-                  >
-                    {t('builder.alerts.loadFailed')}
-                  </div>
-                ) : (
-                  <>
-                    <FormattingControls
-                      settings={templateSettings}
-                      onChange={handleSettingsChange}
+              {/* Preview Content: the active tab's panel */}
+              {/* On the Resume tab a click on a section opens it in the editor: a pointer
+                  shortcut, since the editor itself is in reach of the keyboard. */}
+              <div
+                id={`builder-panel-${activeTab}`}
+                role="tabpanel"
+                aria-labelledby={`builder-tab-${activeTab}`}
+                className={cn(
+                  'flex-1 overflow-y-auto',
+                  activeTab === 'resume' && '[&_[data-resume-section]]:cursor-pointer'
+                )}
+                onClick={activeTab === 'resume' ? handlePreviewClick : undefined}
+              >
+                {/* Resume Preview (the Writing tab shows the resume it edits) */}
+                {(activeTab === 'resume' || activeTab === 'writing') && (
+                  <PaginatedPreview
+                    resumeData={localizedResumeDataForPreview}
+                    settings={templateSettings}
+                    photo={photo}
+                  />
+                )}
+
+                {/* Cover Letter Preview */}
+                {activeTab === 'cover-letter' &&
+                  (coverLetter && resumeData.personalInfo ? (
+                    <div className="p-6">
+                      <CoverLetterPreview
+                        content={coverLetter}
+                        personalInfo={resumeData.personalInfo}
+                        pageSize={templateSettings.pageSize}
+                      />
+                    </div>
+                  ) : (
+                    nothingYet
+                  ))}
+
+                {/* Outreach Preview */}
+                {activeTab === 'outreach' &&
+                  (outreachMessage ? (
+                    <div className="p-6">
+                      <OutreachPreview content={outreachMessage} />
+                    </div>
+                  ) : (
+                    nothingYet
+                  ))}
+
+                {/* Interview Prep: practice, or the prompt to generate it */}
+                {activeTab === 'interview-prep' &&
+                  (interviewPrep || canGenerateInterviewPrep ? (
+                    <InterviewPrepView
+                      interviewPrep={interviewPrep}
+                      isGenerating={isGeneratingInterviewPrep}
+                      error={interviewPrepError}
+                      onGenerate={handleGenerateInterviewPrep}
+                      isTailoredResume={isTailoredResume}
+                      canGenerate={canGenerateInterviewPrep}
+                      unavailableMessage={interviewPrepUnavailableMessage}
+                      resumeId={resumeId}
                     />
-                    <ResumeForm resumeData={resumeData} onUpdate={handleUpdate} />
-                  </>
-                ))}
+                  ) : (
+                    nothingYet
+                  ))}
 
-              {/* Cover Letter Editor */}
-              {activeTab === 'cover-letter' &&
-                (coverLetter ? (
-                  <CoverLetterEditor
-                    content={coverLetter}
-                    onChange={setCoverLetter}
-                    onSave={handleSaveCoverLetter}
-                    isSaving={isCoverLetterSaving}
+                {/* JD Match Comparison */}
+                {activeTab === 'jd-match' && jobDescription && (
+                  <JDComparisonView
+                    jobDescription={jobDescription}
+                    resumeData={resumeData}
+                    jobKeywords={jobKeywords}
+                    company={jobCompany}
+                    forcedKeywords={jobForcedKeywords}
                   />
-                ) : (
-                  <GeneratePrompt
-                    type="cover-letter"
-                    isGenerating={isGeneratingCoverLetter}
-                    onGenerate={handleGenerateCoverLetter}
-                    isTailoredResume={isTailoredResume}
+                )}
+
+                {/* ATS Parse Check */}
+                {activeTab === 'ats-check' && (
+                  <AtsCheckView
+                    resumeId={resumeId}
+                    settings={templateSettings}
+                    locale={uiLanguage}
+                    hasUnsavedChanges={hasUnsavedChanges}
                   />
-                ))}
-
-              {/* Outreach Editor */}
-              {activeTab === 'outreach' &&
-                (outreachMessage ? (
-                  <OutreachEditor
-                    content={outreachMessage}
-                    onChange={setOutreachMessage}
-                    onSave={handleSaveOutreach}
-                    isSaving={isOutreachSaving}
-                  />
-                ) : (
-                  <GeneratePrompt
-                    type="outreach"
-                    isGenerating={isGeneratingOutreach}
-                    onGenerate={handleGenerateOutreach}
-                    isTailoredResume={isTailoredResume}
-                  />
-                ))}
-
-              {/* Interview Prep Read-Only View */}
-              {activeTab === 'interview-prep' && (
-                <InterviewPrepView
-                  interviewPrep={interviewPrep}
-                  isGenerating={isGeneratingInterviewPrep}
-                  error={interviewPrepError}
-                  onGenerate={handleGenerateInterviewPrep}
-                  isTailoredResume={isTailoredResume}
-                  canGenerate={canGenerateInterviewPrep}
-                  unavailableMessage={interviewPrepUnavailableMessage}
-                  className="p-0"
-                />
-              )}
-
-              {/* JD Match Info Panel */}
-              {activeTab === 'jd-match' && (
-                <div className="space-y-4">
-                  <div className="border-2 border-black bg-white p-4">
-                    <h3 className="font-mono text-sm font-bold uppercase mb-2">
-                      {t('builder.jdMatch.aboutTitle')}
-                    </h3>
-                    <p className="text-sm text-ink-soft leading-relaxed">
-                      {t('builder.jdMatch.aboutDescription')}
-                    </p>
-                  </div>
-
-                  <div className="border-2 border-black bg-background p-4">
-                    <h3 className="font-mono text-sm font-bold uppercase mb-2">
-                      {t('builder.jdMatch.highlightedKeywordsTitle')}
-                    </h3>
-                    <p className="text-sm text-ink-soft leading-relaxed">
-                      {(() => {
-                        const template = t(
-                          'builder.jdMatch.highlightedKeywordsDescriptionTemplate'
-                        );
-                        const parts = template.split('__COLOR__');
-                        if (parts.length < 2) return template;
-                        return (
-                          <>
-                            {parts[0]}
-                            <mark className="bg-yellow-200 px-1">
-                              {t('builder.jdMatch.highlightColor')}
-                            </mark>
-                            {parts.slice(1).join('__COLOR__')}
-                          </>
-                        );
-                      })()}
-                    </p>
-                  </div>
-
-                  <div className="border-2 border-black bg-white p-4">
-                    <h3 className="font-mono text-sm font-bold uppercase mb-2">
-                      {t('builder.jdMatch.tipsTitle')}
-                    </h3>
-                    <ul className="text-sm text-ink-soft space-y-1 list-disc list-inside">
-                      <li>{t('builder.jdMatch.tips.items.addMissingKeywords')}</li>
-                      <li>{t('builder.jdMatch.tips.items.focusTechnicalSkills')}</li>
-                      <li>{t('builder.jdMatch.tips.items.matchActionVerbs')}</li>
-                    </ul>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          </div>
+          }
+        />
 
-          {/* Right Panel: Preview with Tabs */}
-          <div className="bg-secondary overflow-hidden flex flex-col no-print">
-            {/* Tabs Header */}
-            <div className="px-6 pt-3 shrink-0 bg-secondary">
-              <RetroTabs
-                tabs={[
-                  { id: 'resume', label: t('builder.previewTabs.resume') },
-                  {
-                    id: 'cover-letter',
-                    label: t('builder.previewTabs.coverLetter'),
-                    disabled: !coverLetter,
-                  },
-                  {
-                    id: 'outreach',
-                    label: t('builder.previewTabs.outreach'),
-                    disabled: !outreachMessage,
-                  },
-                  {
-                    id: 'interview-prep',
-                    label: t('builder.previewTabs.interviewPrep'),
-                    disabled: !isTailoredResume,
-                  },
-                  {
-                    id: 'jd-match',
-                    label: t('builder.previewTabs.jdMatch'),
-                    disabled: !jobDescription,
-                  },
-                ]}
-                activeTab={activeTab}
-                onTabChange={(id) => setActiveTab(id as TabId)}
-              />
-            </div>
-
-            {/* Preview Content */}
-            <div className="flex-1 overflow-y-auto">
-              {/* Resume Preview */}
-              {activeTab === 'resume' && (
-                <PaginatedPreview
-                  resumeData={localizedResumeDataForPreview}
-                  settings={templateSettings}
-                />
-              )}
-
-              {/* Cover Letter Preview */}
-              {activeTab === 'cover-letter' &&
-                (coverLetter && resumeData.personalInfo ? (
-                  <div className="p-6">
-                    <CoverLetterPreview
-                      content={coverLetter}
-                      personalInfo={resumeData.personalInfo}
-                      pageSize={templateSettings.pageSize}
-                    />
-                  </div>
-                ) : (
-                  <GeneratePrompt
-                    type="cover-letter"
-                    isGenerating={isGeneratingCoverLetter}
-                    onGenerate={handleGenerateCoverLetter}
-                    isTailoredResume={isTailoredResume}
-                  />
-                ))}
-
-              {/* Outreach Preview */}
-              {activeTab === 'outreach' &&
-                (outreachMessage ? (
-                  <div className="p-6">
-                    <OutreachPreview content={outreachMessage} />
-                  </div>
-                ) : (
-                  <GeneratePrompt
-                    type="outreach"
-                    isGenerating={isGeneratingOutreach}
-                    onGenerate={handleGenerateOutreach}
-                    isTailoredResume={isTailoredResume}
-                  />
-                ))}
-
-              {/* Interview Prep Preview */}
-              {activeTab === 'interview-prep' && (
-                <InterviewPrepView
-                  interviewPrep={interviewPrep}
-                  isGenerating={isGeneratingInterviewPrep}
-                  error={interviewPrepError}
-                  onGenerate={handleGenerateInterviewPrep}
-                  isTailoredResume={isTailoredResume}
-                  canGenerate={canGenerateInterviewPrep}
-                  unavailableMessage={interviewPrepUnavailableMessage}
-                />
-              )}
-
-              {/* JD Match Comparison */}
-              {activeTab === 'jd-match' && jobDescription && (
-                <JDComparisonView jobDescription={jobDescription} resumeData={resumeData} />
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div className="p-4 bg-background flex justify-between items-center font-mono text-xs text-blue-700 border-t border-black no-print">
-          <span className="uppercase font-bold flex items-center gap-2">
-            <Image
-              src="/logo.svg"
-              alt="Resume Matcher"
-              width={20}
-              height={20}
-              className="w-5 h-5"
-            />
-            {t('builder.footer.moduleLabel')}
-          </span>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <div className="w-2 h-2 bg-green-700"></div>
-              <span className="uppercase">
-                {templateSettings.template === 'swiss-single' ||
-                templateSettings.template === 'modern' ||
-                templateSettings.template === 'latex' ||
-                templateSettings.template === 'clean'
-                  ? t('builder.footer.singleColumn')
-                  : t('builder.footer.twoColumn')}
-              </span>
-            </div>
-            <span className="text-steel-grey">|</span>
-            <span className="uppercase">
-              {templateSettings.pageSize === 'A4' ? 'A4' : t('builder.pageSize.usLetter')}
-            </span>
-          </div>
-        </div>
+        <footer className="shrink-0 border-t border-ink bg-canvas px-4 py-2 no-print">
+          <CommunityLinks variant="builder" />
+        </footer>
       </div>
+
+      {agentMode && (
+        <AgentPromptDialog
+          task={agentTask}
+          resumeId={resumeId ?? ''}
+          onClose={() => setAgentTask(null)}
+        />
+      )}
 
       {/* Regenerate Confirmation Dialog */}
       <ConfirmDialog
@@ -1504,9 +2102,13 @@ const ResumeBuilderContent = () => {
         title={t('builder.regenerateDialog.title', {
           title: regenerateDialogContentTitle,
         })}
-        description={t('builder.regenerateDialog.description', {
-          title: regenerateDialogContentTitle,
-        })}
+        description={
+          showRegenerateDialog === 'interview-prep'
+            ? t('interviewPrep.regenerateDescription')
+            : t('builder.regenerateDialog.description', {
+                title: regenerateDialogContentTitle,
+              })
+        }
         confirmLabel={regenerateDialogConfirmLabel}
         cancelLabel={t('common.cancel')}
         variant="warning"
@@ -1515,15 +2117,18 @@ const ResumeBuilderContent = () => {
 
       {/* Local Draft Recovery Dialog */}
       <ConfirmDialog
-        open={pendingDraftRestore !== null}
+        open={pendingDraftRestore !== null || pendingAttachmentDraftRestore !== null}
         onOpenChange={() => undefined}
+        dismissible={false}
         title={t('builder.draftRecovery.title')}
-        description={t('builder.draftRecovery.description')}
+        description={t(
+          resumeId ? 'builder.draftRecovery.description' : 'builder.draftRecovery.newDescription'
+        )}
         confirmLabel={t('builder.draftRecovery.restoreDraft')}
-        cancelLabel={t('builder.draftRecovery.useServer')}
+        cancelLabel={t(resumeId ? 'builder.draftRecovery.useServer' : 'builder.discardChanges')}
         variant="warning"
         closeOnConfirm={false}
-        onConfirm={handleRestoreLocalDraft}
+        onConfirm={handleRestorePendingDrafts}
         onCancel={handleKeepServerDraft}
       />
 
@@ -1531,10 +2136,26 @@ const ResumeBuilderContent = () => {
       <ConfirmDialog
         open={showLeaveWithLocalDraftDialog}
         onOpenChange={setShowLeaveWithLocalDraftDialog}
-        title={t('builder.leaveWithLocalDraft.title')}
-        description={t('builder.leaveWithLocalDraft.description')}
-        confirmLabel={t('builder.leaveWithLocalDraft.leave')}
-        cancelLabel={t('builder.leaveWithLocalDraft.stay')}
+        title={t(
+          hasCurrentRecoveryDraft
+            ? 'builder.leaveWithLocalDraft.title'
+            : 'builder.leaveWithoutDraft.title'
+        )}
+        description={t(
+          hasCurrentRecoveryDraft
+            ? 'builder.leaveWithLocalDraft.description'
+            : 'builder.leaveWithoutDraft.description'
+        )}
+        confirmLabel={t(
+          hasCurrentRecoveryDraft
+            ? 'builder.leaveWithLocalDraft.leave'
+            : 'builder.leaveWithoutDraft.leave'
+        )}
+        cancelLabel={t(
+          hasCurrentRecoveryDraft
+            ? 'builder.leaveWithLocalDraft.stay'
+            : 'builder.leaveWithoutDraft.stay'
+        )}
         variant="warning"
         onConfirm={handleLeaveWithLocalDraft}
       />
@@ -1566,6 +2187,7 @@ const ResumeBuilderContent = () => {
         regenerateErrors={regenerateWizard.regenerateErrors}
         isGenerating={regenerateWizard.isGenerating}
         isApplying={regenerateWizard.isApplying}
+        needsRefresh={regenerateWizard.needsRefresh}
         error={regenerateWizard.error}
         onGenerate={regenerateWizard.generate}
         onAccept={regenerateWizard.acceptChanges}
@@ -1576,11 +2198,18 @@ const ResumeBuilderContent = () => {
   );
 };
 
-export const ResumeBuilder = () => {
+const ResumeBuilderDocument = ({ agentMode }: ResumeBuilderProps) => {
+  const searchParams = useSearchParams();
+  // Query-only navigation can retain this page. Remount the editor at the
+  // document boundary so every baseline, queue and draft belongs to one ID.
+  return <ResumeBuilderContent key={searchParams.get('id') ?? 'new'} agentMode={agentMode} />;
+};
+
+export const ResumeBuilder = ({ agentMode }: ResumeBuilderProps) => {
   const { t } = useTranslations();
   return (
     <Suspense fallback={<div>{t('common.loading')}</div>}>
-      <ResumeBuilderContent />
+      <ResumeBuilderDocument agentMode={agentMode} />
     </Suspense>
   );
 };

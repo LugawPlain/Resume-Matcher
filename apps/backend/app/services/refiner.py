@@ -11,9 +11,10 @@ import copy
 import json
 import logging
 import re
-from functools import lru_cache
 from typing import Any
 
+from app.ai_budget import AIOperationDeadlineExceeded
+from app.ai_limits import PromptSizeError
 from app.llm import complete_json
 from app.prompts.refinement import (
     AI_PHRASE_BLACKLIST,
@@ -27,30 +28,19 @@ from app.schemas.refinement import (
     RefinementConfig,
     RefinementResult,
 )
+from app.services.resume_preservation import finalize_ai_resume
+from app.services.text_match import keyword_in_text, normalize_skill_key
 
 logger = logging.getLogger(__name__)
 
 # LLM-012: Job description truncation limits
 MAX_JD_LENGTH = 2000
-MIN_TRUNCATION_WARNING_LENGTH = 1500
 
 
-def _keyword_in_text(keyword: str, text: str) -> bool:
-    """Check if keyword exists as a whole term in text.
-
-    SVC-010: Uses term boundaries instead of substring matching to avoid
-    false positives like 'python' matching 'pythonic' or 'go' matching 'going'.
-    """
-    escaped = re.escape(keyword.strip().lower())
-    if not escaped:
-        return False
-    pattern = rf"(?<!\w){escaped}(?!\w)"
-    return bool(re.search(pattern, text.lower()))
-
-
-def _normalize_skill_key(skill: str) -> str:
-    """Normalize a skill for case-insensitive comparisons."""
-    return re.sub(r"\s+", " ", skill.strip()).casefold()
+def count_retained_keywords(keywords: list[str], resume: dict[str, Any]) -> int:
+    """Count refinement keywords still present in the finalized resume."""
+    text = _extract_all_text(resume)
+    return sum(keyword_in_text(keyword, text) for keyword in keywords)
 
 
 def _extract_jd_skill_keys(
@@ -67,9 +57,9 @@ def _extract_jd_skill_keys(
             if (
                 isinstance(value, str)
                 and value.strip()
-                and _keyword_in_text(value, job_description)
+                and keyword_in_text(value, job_description)
             ):
-                keys.add(_normalize_skill_key(value))
+                keys.add(normalize_skill_key(value))
     return keys
 
 
@@ -79,6 +69,8 @@ async def refine_resume(
     job_description: str,
     job_keywords: dict[str, Any],
     config: RefinementConfig | None = None,
+    *,
+    fixed_row_sections: tuple[str, ...] = (),
 ) -> RefinementResult:
     """Multi-pass refinement of an initially tailored resume.
 
@@ -88,6 +80,8 @@ async def refine_resume(
         job_description: Raw job description text
         job_keywords: Extracted job keywords
         config: Refinement configuration
+        fixed_row_sections: Sections whose bullet set the harness already chose;
+            the refiner's preservation keeps one row per chosen bullet there
 
     Returns:
         RefinementResult with refined data and analysis
@@ -97,6 +91,8 @@ async def refine_resume(
 
     current = _deep_copy(initial_tailored)
     passes = 0
+    attempts = 0
+    alignment_fixed = 0
     ai_phrases_found: list[str] = []
     keyword_analysis: KeywordGapAnalysis | None = None
     alignment: AlignmentReport | None = None
@@ -110,28 +106,51 @@ async def refine_resume(
                 len(keyword_analysis.injectable_keywords),
                 keyword_analysis.injectable_keywords,
             )
+            attempts += 1
+            before = _deep_copy(current)
             try:
-                current = await inject_keywords(
+                candidate = await inject_keywords(
                     current,
                     keyword_analysis.injectable_keywords,
                     master_resume,
                     job_description,
                 )
-                passes += 1
+                current = finalize_ai_resume(
+                    initial_tailored,
+                    candidate,
+                    fixed_row_sections=fixed_row_sections,
+                )
+                if current != before:
+                    passes += 1
+            except (AIOperationDeadlineExceeded, PromptSizeError):
+                raise
             except Exception as e:
                 logger.warning("Keyword injection failed: %s", e)
+                current = before
+
+    # The keyword writer is the last whole-resume author. Re-apply the source
+    # contract immediately after it so later deterministic cleanup and
+    # alignment can still remove disallowed content.
+    current = finalize_ai_resume(
+        initial_tailored, current, fixed_row_sections=fixed_row_sections
+    )
 
     # Pass 2: AI phrase removal and polish (local, no LLM call)
     if config.enable_ai_phrase_removal:
-        current, removed = remove_ai_phrases(current, job_description)
+        attempts += 1
+        before = _deep_copy(current)
+        current, removed = remove_ai_phrases(
+            current, job_description, protected_text=_extract_all_text(master_resume)
+        )
         ai_phrases_found.extend(removed)
-        if removed:
+        if current != before:
             logger.info("Removed %d AI phrases: %s", len(removed), removed)
             passes += 1
 
     # Pass 3: Master alignment validation
     # LLM-008: Alignment validation is MANDATORY - not optional fallback
     if config.enable_master_alignment_check:
+        attempts += 1
         alignment = validate_master_alignment(
             current,
             master_resume,
@@ -151,19 +170,26 @@ async def refine_resume(
                 len(critical_violations),
             )
 
-            if critical_violations:
-                # LLM-008: Remove fabricated content before returning
-                logger.error(
-                    "Alignment violations found - removing fabricated content: %s",
-                    [v.value for v in critical_violations],
-                )
-                # Fix violations before returning
-                current = fix_alignment_violations(current, alignment.violations)
+            before = _deep_copy(current)
+            current = fix_alignment_violations(current, alignment.violations)
+            if current != before:
                 passes += 1
-            else:
-                # Non-critical violations - fix and continue
-                current = fix_alignment_violations(current, alignment.violations)
-                passes += 1
+            after = validate_master_alignment(
+                current,
+                master_resume,
+                allowed_new_skills=_extract_jd_skill_keys(
+                    job_keywords, job_description
+                ),
+            )
+            remaining = {
+                (v.field_path, v.violation_type, v.value)
+                for v in after.violations
+                if v.severity == "critical"
+            }
+            alignment_fixed = sum(
+                (v.field_path, v.violation_type, v.value) not in remaining
+                for v in critical_violations
+            )
 
     # Calculate final match percentage
     final_match = calculate_keyword_match(current, job_keywords)
@@ -171,6 +197,15 @@ async def refine_resume(
     return RefinementResult(
         refined_data=current,
         passes_completed=passes,
+        passes_attempted=attempts,
+        keywords_applied=[
+            keyword
+            for keyword in (
+                keyword_analysis.injectable_keywords if keyword_analysis else []
+            )
+            if keyword_in_text(keyword, _extract_all_text(current))
+        ],
+        alignment_violations_fixed=alignment_fixed,
         keyword_analysis=keyword_analysis,
         alignment_report=alignment,
         ai_phrases_removed=ai_phrases_found,
@@ -209,9 +244,9 @@ def analyze_keyword_gaps(
     non_injectable: list[str] = []
 
     for keyword in all_jd_keywords:
-        if not _keyword_in_text(keyword, tailored_text):
+        if not keyword_in_text(keyword, tailored_text):
             missing.append(keyword)
-            if _keyword_in_text(keyword, master_text):
+            if keyword_in_text(keyword, master_text):
                 injectable.append(keyword)
             else:
                 non_injectable.append(keyword)
@@ -230,19 +265,53 @@ def analyze_keyword_gaps(
     )
 
 
+# Plural forms for replacements that don't take a plain "s" ("analysis" ->
+# "analysiss"), keyed by the lowercase blacklisted phrase.
+_PLURAL_REPLACEMENTS: dict[str, str] = {
+    "paradigm": "approaches",
+    "deep dive": "analyses",
+    "bandwidth": "capacities",
+    "low-hanging fruit": "quick wins",
+    "move the needle": "make progress",
+}
+
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    """Case-insensitive pattern for a blacklisted phrase, matching whole words.
+
+    Word-like phrases must start at a word boundary and may be followed by a
+    plural "s" ("stakeholder" also matches "stakeholders"), but not by other
+    letters ("robust" does not match "robustness"). An "a"/"an" right before
+    the phrase is captured so it can agree with the replacement. Punctuation
+    entries such as dashes match anywhere.
+    """
+    starts_word = phrase[:1].isalnum()
+    ends_word = phrase[-1:].isalnum()
+    article = r"(?:(?<!\w)(?P<article>an?)\s+)?" if starts_word else ""
+    start = r"(?<!\w)" if starts_word else ""
+    end = r"(?P<plural>s?)(?!\w)" if ends_word else ""
+    return re.compile(
+        f"{article}{start}(?P<phrase>{re.escape(phrase)}){end}", re.IGNORECASE
+    )
+
+
 def remove_ai_phrases(
     data: dict[str, Any],
     job_description: str = "",
+    protected_text: str = "",
 ) -> tuple[dict[str, Any], list[str]]:
     """Remove AI-generated phrases from resume content.
 
     This is a local operation that doesn't require an LLM call.
-    It performs case-insensitive replacement of blacklisted phrases.
-    Phrases that appear in the job description are protected from removal.
+    It performs case-insensitive, whole-word replacement of blacklisted phrases.
+    Phrases that appear in the job description are protected from removal, and
+    so are phrases in ``protected_text`` (the candidate's own master resume), so
+    only wording the AI introduced is replaced.
 
     Args:
         data: Resume data dictionary
         job_description: Job description text; phrases found here are skipped
+        protected_text: Candidate-written text; phrases found here are skipped
 
     Returns:
         Tuple of (cleaned data, list of removed phrases)
@@ -257,21 +326,67 @@ def remove_ai_phrases(
     if jd_protected:
         logger.info("JD-protected phrases (skipping removal): %s", jd_protected)
 
+    # Protection is per phrase, not per sentence: a word the candidate uses in
+    # their own resume is their vocabulary, so it isn't scrubbed anywhere.
+    # Sentence-level tracking wouldn't survive the LLM rewording around it.
+    patterns = {phrase: _phrase_pattern(phrase) for phrase in AI_PHRASE_BLACKLIST}
+    own_words = {
+        phrase.lower()
+        for phrase, pattern in patterns.items()
+        if protected_text and pattern.search(protected_text)
+    }
+    if own_words:
+        logger.info("Phrases from the master resume (skipping removal): %s", own_words)
+
     # Use a set to avoid duplicate tracking
     removed: set[str] = set()
 
     def clean_text(text: str) -> str:
         cleaned = text
-        for phrase in AI_PHRASE_BLACKLIST:
-            # Skip phrases that appear in the job description
-            if phrase.lower() in jd_protected:
+        for phrase, pattern in patterns.items():
+            # Skip phrases from the job description or the candidate's own resume
+            if phrase.lower() in jd_protected or phrase.lower() in own_words:
                 continue
-            if phrase.lower() in cleaned.lower():
-                removed.add(phrase)
-                replacement = AI_PHRASE_REPLACEMENTS.get(phrase.lower(), "")
-                # Case-insensitive replacement
-                pattern = re.compile(re.escape(phrase), re.IGNORECASE)
-                cleaned = pattern.sub(replacement, cleaned)
+            if not pattern.search(cleaned):
+                continue
+            removed.add(phrase)
+            replacement = AI_PHRASE_REPLACEMENTS.get(phrase.lower(), "")
+
+            plural_replacement = _PLURAL_REPLACEMENTS.get(phrase.lower())
+
+            def substitute(
+                match: re.Match[str],
+                replacement: str = replacement,
+                plural_replacement: str | None = plural_replacement,
+            ) -> str:
+                plural = match.groupdict().get("plural") or ""
+                if plural and plural_replacement:
+                    replacement, plural = plural_replacement, ""
+                # Keep sentence case: "Spearheaded" -> "Led", not "led".
+                if replacement and match.group("phrase")[0].isupper():
+                    replacement = replacement[0].upper() + replacement[1:]
+                # The plural "s" belongs to the phrase: "stakeholders" -> "team
+                # members", and a removed "disruptors" leaves nothing behind.
+                if replacement:
+                    replacement += plural
+                article = match.groupdict().get("article")
+                if not article:
+                    return replacement
+                if not replacement:
+                    return ""  # "a disruptor" goes entirely, not leaving "a "
+                wanted = "an" if replacement[0].lower() in "aeiou" else "a"
+                if article[0].isupper():
+                    wanted = wanted.capitalize()
+                return f"{wanted} {replacement}"
+
+            cleaned = pattern.sub(substitute, cleaned)
+            if not replacement:
+                # Removing a phrase outright leaves a double space ("Joined  in")
+                # or a space before punctuation ("Joined ."), and at either end of
+                # the string a lone leading/trailing space; tidy just that.
+                cleaned = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", cleaned)
+                cleaned = re.sub(r"(?<![ \t])[ \t]+([.,;:!?])", r"\1", cleaned)
+                cleaned = cleaned.strip(" \t")
         return cleaned
 
     def clean_recursive(obj: Any) -> Any:
@@ -318,21 +433,21 @@ def validate_master_alignment(
         if isinstance(s, str)
     )
     allowed_skills = {
-        _normalize_skill_key(skill)
+        normalize_skill_key(skill)
         for skill in (allowed_new_skills or set())
         if isinstance(skill, str) and skill.strip()
     }
     master_full_text = _extract_all_text(master).lower()
 
     for skill in tailored_skills - master_skills:
-        if _normalize_skill_key(skill) in allowed_skills:
+        if normalize_skill_key(skill) in allowed_skills:
             continue
         # Check substring/containment: e.g. "Python" in "Python 3.x"
         has_substring_match = any(
             skill in ms or ms in skill for ms in master_skills if ms
         )
         # Check if skill appears anywhere in master resume text
-        found_in_text = _keyword_in_text(skill, master_full_text)
+        found_in_text = keyword_in_text(skill, master_full_text)
 
         if has_substring_match or found_in_text:
             violations.append(
@@ -556,6 +671,14 @@ async def inject_keywords(
         job_description=truncated_jd,
     )
 
+    def validate_writer_result(result: dict[str, Any]) -> dict[str, Any]:
+        if not _validate_resume_structure(result):
+            raise ValueError("Keyword injection corrupted resume structure")
+        for field in ("workExperience", "education", "personalProjects"):
+            if tailored.get(field) and not result.get(field):
+                raise ValueError(f"Keyword injection omitted populated {field}")
+        return result
+
     try:
         result = await complete_json(
             prompt=prompt,
@@ -564,6 +687,8 @@ async def inject_keywords(
                 "fabricated content. Return only valid JSON matching the input schema."
             ),
             max_tokens=8192,
+            response_validator=validate_writer_result,
+            operation="keyword_injection",
         )
 
         # LLM-014: Validate the result maintains required structure
@@ -583,6 +708,8 @@ async def inject_keywords(
         # uses for dates, skills, personalInfo and custom sections.
         return _preserve_description_styles(tailored, result)
 
+    except (AIOperationDeadlineExceeded, PromptSizeError):
+        raise
     except Exception as e:
         logger.warning("Keyword injection failed: %s", e)
         return tailored
@@ -638,6 +765,16 @@ def fix_alignment_violations(
     return fixed
 
 
+def job_keyword_terms(jd_keywords: dict[str, Any]) -> list[str]:
+    """Distinct JD terms that keyword match is scored on, in posting order."""
+    terms: dict[str, None] = {}
+    for field in ("required_skills", "preferred_skills", "keywords"):
+        for term in jd_keywords.get(field) or []:
+            if isinstance(term, str):
+                terms.setdefault(term, None)
+    return list(terms)
+
+
 def calculate_keyword_match(
     resume: dict[str, Any],
     jd_keywords: dict[str, Any],
@@ -653,10 +790,7 @@ def calculate_keyword_match(
     """
     resume_text = _extract_all_text(resume).lower()
 
-    all_keywords: set[str] = set()
-    all_keywords.update(jd_keywords.get("required_skills", []))
-    all_keywords.update(jd_keywords.get("preferred_skills", []))
-    all_keywords.update(jd_keywords.get("keywords", []))
+    all_keywords = job_keyword_terms(jd_keywords)
 
     # SVC-009: Return 0% if no keywords (not 100% - that's misleading)
     if not all_keywords:
@@ -664,14 +798,12 @@ def calculate_keyword_match(
         return 0.0
 
     # SVC-010: Use word boundary matching instead of substring
-    matched = sum(1 for kw in all_keywords if _keyword_in_text(kw, resume_text))
+    matched = sum(1 for kw in all_keywords if keyword_in_text(kw, resume_text))
     return (matched / len(all_keywords)) * 100
 
 
 def _extract_all_text(data: dict[str, Any]) -> str:
     """Extract all text content from resume data for keyword matching.
-
-    SVC-011: Uses caching to avoid repeated extraction on same resume data.
 
     Args:
         data: Resume data dictionary
@@ -679,19 +811,6 @@ def _extract_all_text(data: dict[str, Any]) -> str:
     Returns:
         Concatenated text from all resume sections
     """
-    # Create a cache key from the data
-    data_json = json.dumps(data, sort_keys=True, default=str)
-    return _extract_all_text_cached(data_json)
-
-
-@lru_cache(maxsize=100)
-def _extract_all_text_cached(data_json: str) -> str:
-    """Cached implementation of text extraction.
-
-    SVC-011: LRU cache avoids re-extracting text from the same resume
-    multiple times during a single refinement pass.
-    """
-    data = json.loads(data_json)
     parts: list[str] = []
 
     # Summary

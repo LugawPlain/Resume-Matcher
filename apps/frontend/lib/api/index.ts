@@ -35,6 +35,7 @@ export {
   createInitialResumeWizardState,
   finalizeResumeWizard,
   postResumeWizardTurn,
+  ResumeWizardConflictError,
   type ResumeWizardAction,
   type ResumeWizardFinalizeResponse,
   type ResumeWizardSection,
@@ -47,9 +48,7 @@ export {
 // Config operations
 export {
   fetchLlmConfig,
-  fetchLlmApiKey,
   updateLlmConfig,
-  updateLlmApiKey,
   testLlmConnection,
   fetchSystemStatus,
   PROVIDER_INFO,
