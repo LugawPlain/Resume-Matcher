@@ -32,11 +32,29 @@ services:
       # CORS origins (JSON array format). FRONTEND_BASE_URL is auto-included.
       #- CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
     restart: unless-stopped
-
+  resume-matcher-marketing:
+    image: ghcr.io/srbhr/resume-matcher
+    build: .
+    container_name: resume-matcher-marketing
+    ports:
+      - "8001:3000"
+    volumes:
+      - resume-data-marketing:/app/backend/data
+    environment:
+      - FRONTEND_BASE_URL=http://localhost:8001
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_LLM=${LOG_LLM:-WARNING}
+      - LLM_PROVIDER=${LLM_PROVIDER:-openai}
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_API_BASE=${LLM_API_BASE:-}
+    restart: unless-stopped
 #secrets:
 #  llm_api_key:
 #    file: ./secrets/llm_api_key
 
 volumes:
   resume-data:
+    driver: local
+  resume-data-marketing:
     driver: local
